@@ -135,8 +135,8 @@ replay has removed every emulated node and the API confirms none remain, KWOK
 targets are no longer required; healthy kube-state-metrics scrapes still advance
 the export watermark. Removed targets left temporarily in discovery are ignored.
 A newly live node whose KWOK target is not yet discovered, or discovered but
-never scraped, does not hold the watermark for up to 180 real seconds
-(`DISCOVERY_GRACE_SECONDS`; discovery took 20-60 s, while at 5× a node arrives
+never scraped, does not hold the watermark for up to 600 real seconds
+(`DISCOVERY_GRACE_SECONDS`; discovery took up to 223 s at 5×, where a node arrives
 every 60 s). Prometheus does not backfill, so that target has no samples before
 its first scrape and nothing is lost by confirming the others. Past the grace,
 or if a node already scraped loses its target, collection fails as before.

@@ -26,8 +26,8 @@ from infrastructure.service_monitor.service_monitor_manager import ServiceMonito
 import threading
 
 # Real seconds a newly applied node may wait for its KWOK scrape target to be
-# discovered (observed 20-60 s) before collection reports a failure.
-DISCOVERY_GRACE_SECONDS = 180
+# discovered (observed up to 223 s at 5x) before collection reports a failure.
+DISCOVERY_GRACE_SECONDS = 600
 
 
 class Manager:
