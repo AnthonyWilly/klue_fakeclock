@@ -25,6 +25,11 @@ from infrastructure.manager import InfrastructureManager
 from infrastructure.service_monitor.service_monitor_manager import ServiceMonitorManager
 import threading
 
+# Real seconds a newly applied node may wait for its KWOK scrape target to be
+# discovered (observed 20-60 s) before collection reports a failure.
+DISCOVERY_GRACE_SECONDS = 180
+
+
 class Manager:
     """
     Manager class is responsible for managing Kubernetes resources and orchestrating the setup and execution
@@ -77,6 +82,7 @@ class Manager:
         self.pods_mapping.issue_handler = lambda message, **context: self.report.issue(
             message, warning=True, component='pods_mapping', stage='preparation', **context)
         self.collector = Collector(step=self.intervals.query, intervals=self.intervals)
+        self.collector.discovery_grace = DISCOVERY_GRACE_SECONDS
         self.service_monitor_manager = ServiceMonitorManager(interval_seconds=self.intervals.kwok)
         self.service_monitor_manager.issue_handler = lambda error, **context: self.report.issue(
             error, component='service_monitor', **context)
@@ -175,7 +181,10 @@ class Manager:
         self.collection_diagnostics['expected_nodes'] = len(expected)
         self.collection_diagnostics['live_nodes'] = len(live)
         self.collection_diagnostics['kwok_targets_not_required'] = empty
-        return self.collector.targets(self.intervals, nodes=sorted(live), allow_empty_kwok=empty)
+        confirmed = self.collector.targets(self.intervals, nodes=sorted(live), allow_empty_kwok=empty)
+        self.collection_diagnostics['target_discovery'] = dict(
+            self.collector.discovery_stats, grace=self.collector.discovery_grace)
+        return confirmed
 
     def collect_loop(self, start_time):
         """Export confirmed grid points; stop wakes immediately and flushes the tail."""

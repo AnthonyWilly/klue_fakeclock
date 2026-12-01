@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT / 'kwok-karpenter-install/configuration-files/kube-state-metrics-resources.yaml'
 
 
-def test_cpu_overlay_preserves_release_configuration_and_vpa_arguments(tmp_path):
+def test_resource_overlay_preserves_release_configuration_and_vpa_arguments(tmp_path):
     kubectl = shutil.which('kubectl')
     if kubectl is None:
         pytest.skip('kubectl required for offline strategic merge regression')
@@ -44,4 +44,7 @@ def test_cpu_overlay_preserves_release_configuration_and_vpa_arguments(tmp_path)
     expected_containers[0]['resources']['limits']['cpu'] = '1000m'
     expected_containers[1]['resources']['requests']['cpu'] = '100m'
     expected_containers[1]['resources']['limits']['cpu'] = '500m'
+    # The sidecar proxies every KSM scrape; 40Mi is OOMKilled under accelerated replay.
+    expected_containers[1]['resources']['requests']['memory'] = '64Mi'
+    expected_containers[1]['resources']['limits']['memory'] = '256Mi'
     assert merged['spec'] == expected['spec']

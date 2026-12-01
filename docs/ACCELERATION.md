@@ -134,6 +134,14 @@ the current fake-node set, and requires scrape targets for live nodes. When the
 replay has removed every emulated node and the API confirms none remain, KWOK
 targets are no longer required; healthy kube-state-metrics scrapes still advance
 the export watermark. Removed targets left temporarily in discovery are ignored.
+A newly live node whose KWOK target is not yet discovered, or discovered but
+never scraped, does not hold the watermark for up to 180 real seconds
+(`DISCOVERY_GRACE_SECONDS`; discovery took 20-60 s, while at 5× a node arrives
+every 60 s). Prometheus does not backfill, so that target has no samples before
+its first scrape and nothing is lost by confirming the others. Past the grace,
+or if a node already scraped loses its target, collection fails as before.
+`collection.target_discovery` reports pending nodes, nodes that waited and the
+maximum wait.
 Unexpected node disappearance, missing live targets, stale/missing historical
 samples and HTTP errors remain collection errors. `run.json` collection metadata
 includes expected/live node counts and `kwok_targets_not_required`. Autoscaler
@@ -164,10 +172,12 @@ these values divided by F (at 5×: 1 s, 3 s, 6 s, 6 s). Factors must also satisf
 the supported whole-millisecond scrape intervals described in the README.
 
 Setup reapplies `kwok-karpenter-install/configuration-files/kube-state-metrics-resources.yaml`
-after the kube-prometheus manifests. This CPU overlay gives kube-state-metrics
+after the kube-prometheus manifests. This overlay gives kube-state-metrics
 a 100m request and 1000m limit, and its main HTTPS proxy a 100m request and 500m
-limit. It preserves memory settings and the telemetry proxy. The release's 40m
-main-proxy limit caused scrape timeouts on a large trace even at 1×. These
+limit for CPU and a 64Mi request and 256Mi limit for memory. It preserves the
+kube-state-metrics memory settings and the telemetry proxy. The release's 40m
+main-proxy limit caused scrape timeouts on a large trace even at 1×, and its
+40Mi memory limit was OOMKilled at 5× (6 s scrapes), leaving KSM gaps. These
 settings provide initial headroom; verify scrape health at each speed factor.
 Setup also repairs legacy ServiceMonitor apply metadata before reapplying the
 release manifests. Sampling intervals are updated with a patch of endpoints,

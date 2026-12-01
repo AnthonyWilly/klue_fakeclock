@@ -1,5 +1,8 @@
-# CPU headroom for large emulated workloads. Strategic merge preserves the
-# release's memory settings, authentication, arguments and telemetry sidecar.
+# CPU headroom for large emulated workloads, and memory headroom for the
+# kube-rbac-proxy-main sidecar: with accelerated replay (scrape every few real
+# seconds over thousands of pods) the release's 40Mi limit is OOMKilled and
+# KSM samples go missing. Strategic merge preserves the release's other
+# settings, authentication, arguments and telemetry sidecar.
 spec:
   template:
     spec:
@@ -14,5 +17,7 @@ spec:
           resources:
             requests:
               cpu: 100m
+              memory: 64Mi
             limits:
               cpu: 500m
+              memory: 256Mi

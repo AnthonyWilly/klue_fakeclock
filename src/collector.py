@@ -61,6 +61,13 @@ class Collector:
         self._last_written = {}
         self.effective_intervals = {}
         self._source_policies = {}
+        # Real seconds a newly live node may wait for Prometheus to discover
+        # and first scrape its KWOK target. Prometheus never backfills, so
+        # holding the watermark for it only stalls export of other targets.
+        self.discovery_grace = 0
+        self._discovery_started = {}
+        self._discovered = set()
+        self.discovery_stats = dict(pending_nodes=0, max_wait=0.0, nodes_waited=0)
 
     def log(self, message):
         print(f"[COLLECTOR] {message}")
@@ -100,7 +107,7 @@ class Collector:
         if missing or not (MEMORY_METRICS & available):
             raise CollectionError(f'required metrics absent: {sorted(missing)}; memory available: {sorted(MEMORY_METRICS & available)}')
 
-    def targets(self, intervals, nodes=(), allow_empty_kwok=False):
+    def targets(self, intervals, nodes=(), allow_empty_kwok=False, monotonic=time.monotonic):
         """Inspect loaded target configuration and completed scrapes, not applied manifests."""
         data = self.api('targets', {'state': 'active'})
         kwok, ksm = [], []
@@ -131,6 +138,10 @@ class Collector:
         elif nodes:
             kwok = [t for t in kwok if any(
                 f'/metrics/nodes/{node}/' in t['scrapeUrl'] for node in nodes)]
+            nodes = self._discovered_nodes(nodes, kwok, monotonic)
+            kwok = [t for t in kwok if any(
+                f'/metrics/nodes/{node}/' in t['scrapeUrl'] for node in nodes)]
+            allow_empty_kwok = allow_empty_kwok or not nodes
         if (not ksm or (not kwok and not allow_empty_kwok)
                 or any(not any(f'/metrics/nodes/{node}/' in t['scrapeUrl'] for t in kwok) for node in nodes)):
             raise CollectionError('required scrape targets are not active')
@@ -146,6 +157,38 @@ class Collector:
         for target in kwok + ksm:
             timestamps.append(datetime.fromisoformat(target['lastScrape'].replace('Z', '+00:00')).timestamp())
         return min(timestamps)
+
+    def _discovered_nodes(self, nodes, kwok, monotonic):
+        """Drop nodes whose target is not yet discovered or scraped, within the grace.
+
+        A target that was never scraped holds no samples before its first
+        scrape, so confirming the other targets loses nothing. A node still
+        undiscovered after the grace is reported as a collection failure.
+        """
+        if self.discovery_grace <= 0:
+            return list(nodes)
+        now = monotonic()
+        ready, pending = [], []
+        for node in nodes:
+            matches = [t for t in kwok if f'/metrics/nodes/{node}/' in t['scrapeUrl']]
+            if node in self._discovered or (matches and not any(t.get('health') == 'unknown' for t in matches)):
+                # Once scraped, a node is required strictly, as without the grace.
+                ready.append(node)
+                self._discovered.add(node)
+                started = self._discovery_started.pop(node, None)
+                if started is not None:
+                    self.discovery_stats['nodes_waited'] += 1
+                    self.discovery_stats['max_wait'] = max(self.discovery_stats['max_wait'], now - started)
+                continue
+            started = self._discovery_started.setdefault(node, now)
+            if now - started > self.discovery_grace:
+                raise CollectionError(f'scrape target for node {node} not discovered after '
+                                      f'{self.discovery_grace:g}s')
+            pending.append(node)
+        for node in set(self._discovery_started) - set(nodes):
+            del self._discovery_started[node]
+        self.discovery_stats['pending_nodes'] = len(pending)
+        return ready
 
     def source_policy(self, labels):
         """Resolve scrape identity without treating workload labels as target labels."""

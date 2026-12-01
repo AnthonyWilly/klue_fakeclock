@@ -18,6 +18,8 @@ def coordinator_with_nodes(live, actions=()):
         replay_diagnostics=Mock(snapshot=lambda: {'actions': list(actions)}))
     manager.collector = Mock()
     manager.collector.targets.return_value = 1000
+    manager.collector.discovery_stats = dict(pending_nodes=0, max_wait=0.0, nodes_waited=0)
+    manager.collector.discovery_grace = 180
     manager.service_monitor_manager = NS(k8s_api=NS(v1=Mock()), _is_fake_node=lambda node: node.fake)
     manager.service_monitor_manager.k8s_api.v1.list_node.return_value = NS(
         items=[NS(metadata=NS(name=name), fake=True) for name in live] +
@@ -106,3 +108,62 @@ def test_flush_exports_historical_grid_after_all_nodes_removed(tmp_path, monkeyp
     assert manager.collection_diagnostics['kwok_targets_not_required']
     assert manager.collection_cursor.next_index == 4
     assert len(list((tmp_path / 'output_csv_test').glob('*.csv'))) > 0
+
+
+def discovery_collector(grace=180):
+    collector = Collector(30)
+    collector.discovery_grace = grace
+    return collector
+
+
+def test_new_node_waits_for_target_discovery_within_grace():
+    intervals = SamplingIntervals(1)
+    collector = discovery_collector()
+    collector.api = Mock(return_value=targets(intervals))
+    clock = [0.0]
+    # 'new' has no target yet: the other targets still confirm the watermark.
+    assert collector.targets(intervals, nodes=['n', 'new'], monotonic=lambda: clock[0]) == 1000
+    assert collector.discovery_stats['pending_nodes'] == 1
+    clock[0] = 181
+    with pytest.raises(CollectionError, match='not discovered after 180s'):
+        collector.targets(intervals, nodes=['n', 'new'], monotonic=lambda: clock[0])
+
+
+def test_discovered_but_unscraped_target_is_pending_then_strict():
+    intervals = SamplingIntervals(1)
+    collector = discovery_collector()
+    data = targets(intervals)
+    fresh = dict(data['activeTargets'][0], scrapeUrl='http://kwok/metrics/nodes/new/metrics/resource',
+                 health='unknown', lastScrape='0001-01-01T00:00:00Z')
+    data['activeTargets'].append(fresh)
+    collector.api = Mock(return_value=data)
+    clock = [0.0]
+    assert collector.targets(intervals, nodes=['n', 'new'], monotonic=lambda: clock[0]) == 1000
+    fresh.update(health='up', lastScrape=data['activeTargets'][0]['lastScrape'])
+    clock[0] = 40
+    assert collector.targets(intervals, nodes=['n', 'new'], monotonic=lambda: clock[0]) == 1000
+    assert collector.discovery_stats == dict(pending_nodes=0, max_wait=40, nodes_waited=1)
+    # Once scraped, losing the target is an error, not a new grace period.
+    data['activeTargets'].remove(fresh)
+    with pytest.raises(CollectionError, match='not active'):
+        collector.targets(intervals, nodes=['n', 'new'], monotonic=lambda: clock[0])
+
+
+def test_only_pending_nodes_still_require_ksm():
+    intervals = SamplingIntervals(1)
+    collector = discovery_collector()
+    data = targets(intervals)
+    data['activeTargets'] = data['activeTargets'][1:]
+    collector.api = Mock(return_value=data)
+    assert collector.targets(intervals, nodes=['new'], monotonic=lambda: 0) == 1000
+    data['activeTargets'] = []
+    with pytest.raises(CollectionError, match='not active'):
+        collector.targets(intervals, nodes=['new'], monotonic=lambda: 0)
+
+
+def test_without_grace_missing_target_is_strict():
+    intervals = SamplingIntervals(1)
+    collector = Collector(30)
+    collector.api = Mock(return_value=targets(intervals))
+    with pytest.raises(CollectionError, match='not active'):
+        collector.targets(intervals, nodes=['n', 'new'])
