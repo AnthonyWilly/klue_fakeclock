@@ -1,0 +1,9 @@
+# kube-prometheus requests no CPU for Prometheus (10m from the operator's
+# sidecar only), so scrapes compete at minimal weight during accelerated
+# instants. Merge patch on the Prometheus resource keeps the release's
+# memory request.
+spec:
+  resources:
+    requests:
+      cpu: 500m
+      memory: 400Mi

@@ -162,6 +162,16 @@ best-effort basis (a failed query is a warning). KWOK usage CSVs gain the
 `kwok_node` column. Observed before this check: 30 gap instants at 5× and 3 at
 2× on the m4t 1h trace, none in the original Klue.
 
+Those exports located the cause (5× run `0bf3eb86`): every gap instant had
+node targets with `up = 0` and a scrape duration at the 3 s timeout. Scrape
+duration ramps only 30–150 logical seconds after each trace instant (median
+0.6 s, p90 2.9 s) and is ~0.01 s otherwise, i.e. CPU contention while the
+instant's pods and usage are applied. The release runs `kwok-controller` as
+BestEffort, the lowest CPU weight, and Prometheus requests almost no CPU.
+`install-kwok.sh` therefore requests 1 CPU and 256Mi for the controller and
+`setup.sh` requests 500m CPU for Prometheus (`configuration-files/
+kwok-controller-resources.yaml`, `prometheus-resources.yaml`), without limits.
+
 Freshness uses each series' effective Prometheus scrape interval plus timeout,
 with a 1 ms numerical tolerance, both before replay and during historical export.
 The collector matches `job` and `instance`, disambiguating by `endpoint`,

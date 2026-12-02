@@ -70,6 +70,9 @@ kubectl apply -f kube-prometheus/manifests/
 # our CPU overlay after the manifests so subsequent setup runs retain it.
 kubectl -n monitoring patch deployment kube-state-metrics --type=strategic \
     --patch-file "$SCRIPT_DIR/configuration-files/kube-state-metrics-resources.yaml"
+# Prometheus scrapes compete for CPU during accelerated instants.
+kubectl -n monitoring patch prometheus k8s --type=merge \
+    --patch-file "$SCRIPT_DIR/configuration-files/prometheus-resources.yaml" || exit $?
 # Main metrics endpoint only; preserve the installed monitor's other fields.
 KSM_OVERLAY=$(mktemp) || exit $?
 if ! kubectl -n monitoring get servicemonitor kube-state-metrics -o json > "$KSM_OVERLAY"; then

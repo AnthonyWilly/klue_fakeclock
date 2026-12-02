@@ -1,0 +1,15 @@
+# The release runs kwok-controller as BestEffort, the lowest CPU weight in the
+# node. During each accelerated trace instant (pod churn plus usage updates) it
+# was starved: per-node metrics scrapes ramped to the 3 s timeout at 5x, and
+# every failed scrape removed that node's usage from the grid point. A CPU
+# request raises its weight; no limit, so it is never throttled. Strategic
+# merge preserves the release's arguments, probes and config mount.
+spec:
+  template:
+    spec:
+      containers:
+        - name: kwok-controller
+          resources:
+            requests:
+              cpu: 1000m
+              memory: 256Mi

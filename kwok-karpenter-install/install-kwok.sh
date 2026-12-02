@@ -24,6 +24,12 @@ minikube addons enable metrics-server
 
 kubectl delete clusterresourceusage usage-from-annotation --ignore-not-found=true
 
+# Release runs the controller as BestEffort; reserve CPU so metrics scrapes
+# survive the pod and usage bursts of accelerated replay.
+kubectl -n kube-system patch deployment kwok-controller --type=strategic \
+    --patch-file "$SCRIPT_DIR/configuration-files/kwok-controller-resources.yaml" || exit $?
+kubectl -n kube-system rollout status deployment/kwok-controller --timeout=180s || exit $?
+
 # Preserve the release configuration and override only requested worker counts.
 if [[ -n ${KLUE_KWOK_WORKERS_CONFIG:-} ]]; then
     KWOK_CONFIG=$(mktemp) || exit $?
