@@ -226,6 +226,20 @@ class Manager:
             self.collection_diagnostics['error_count'] = self.collection_diagnostics.get('error_count', 0) + 1
             self.collection_diagnostics['errors'].append(str(error))
 
+    def record_sample_gaps(self, final):
+        """Expose grid points missing from KWOK usage; Prometheus cannot backfill them."""
+        gaps = self.collector.gap_summary(self.clock.origin_unix, self.speed_factor)
+        if not isinstance(gaps, dict):
+            return
+        self.collection_diagnostics['sample_gaps'] = gaps
+        if final and gaps['missing_points']:
+            # Usage is understated at these instants even though collection completed.
+            self.report.issue(
+                f"KWOK usage samples missing at {gaps['instants']} grid instants "
+                f"({gaps['missing_points']} series points); scrapes did not reach Prometheus",
+                component='collector', stage='collection',
+                series=gaps['series'], worst=gaps['worst'][:3])
+
     def snapshot(self, final=True):
         progress, lag = {}, {}
         for name, manager in (('infrastructure', self.infrastructure_manager),
@@ -287,6 +301,7 @@ class Manager:
         if self.clock.origin_monotonic is not None and not final:
             self.report.timing(progress_logical=max(
                 progress[name]['final_timestamp'] or 0 for name in ('infrastructure', 'workload')))
+        self.record_sample_gaps(final)
         self.report.update(progress=progress, lag=lag, collection=self.collection_diagnostics,
                            observability=self.observability)
         for error in self.collection_diagnostics['errors'] if final else ():

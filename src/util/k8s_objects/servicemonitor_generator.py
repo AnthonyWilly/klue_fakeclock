@@ -26,6 +26,7 @@ class ServiceMonitorGenerator:
         self.MONITORING_NAMESPACE        = "monitoring"
         self.KWOK_CONTROLLER_NAMESPACE   = "kube-system"
         self.KWOK_CONTROLLER_LABEL       = "kwok-controller"
+        self.NODE_LABEL                  = "kwok_node"
         self.DEFAULT_SCRAPE_INTERVAL     = duration(interval_seconds)
         self.scrape_timeout = duration(min(10, interval_seconds))
 
@@ -56,6 +57,16 @@ class ServiceMonitorGenerator:
                 "path": metrics_path,
                 "interval": self.DEFAULT_SCRAPE_INTERVAL,
                 "scrapeTimeout": self.scrape_timeout,
+                # Every node target shares job/instance/service labels, so
+                # without this their `up` and `scrape_duration_seconds`
+                # series collide and a failed node scrape cannot be told apart.
+                "relabelings": [
+                    {
+                        "action": "replace",
+                        "targetLabel": self.NODE_LABEL,
+                        "replacement": node_name,
+                    }
+                ],
             }
         ]
 

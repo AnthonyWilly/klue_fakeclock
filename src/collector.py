@@ -1,9 +1,11 @@
 """Export raw Prometheus samples on one replay-anchored evaluation grid."""
+import collections
 import csv
 from decimal import Decimal, ROUND_FLOOR
 import glob
 import math
 import os
+import re
 import time
 import zipfile
 from datetime import datetime
@@ -22,6 +24,9 @@ REQUIRED_METRICS = {
     'kube_pod_owner', 'kube_replicaset_owner',
 }
 MEMORY_METRICS = {'container_memory_working_set_bytes', 'container_memory_usage_bytes'}
+USAGE_METRICS = {'container_cpu_usage_seconds_total'} | MEMORY_METRICS
+# Diagnostic exports of the per-node KWOK scrape outcome, keyed by output name.
+KWOK_HEALTH_QUERIES = {'kwok_up': 'up', 'kwok_scrape_duration_seconds': 'scrape_duration_seconds'}
 
 
 class CollectionCursor:
@@ -68,6 +73,13 @@ class Collector:
         self._discovery_started = {}
         self._discovered = set()
         self.discovery_stats = dict(pending_nodes=0, max_wait=0.0, nodes_waited=0)
+        # Usage series that vanish at a grid point and come back were not
+        # scraped there. Prometheus never backfills, so they are reported,
+        # not retried.
+        self._kwok_jobs = set()
+        self._gap_points = 0
+        self._gap_series = set()
+        self._gap_instants = collections.Counter()
 
     def log(self, message):
         print(f"[COLLECTOR] {message}")
@@ -129,6 +141,8 @@ class Collector:
             pool = target.get('scrapePool', '')
             if '/metrics/nodes/' in url:
                 kwok.append(target)
+                if target.get('labels', {}).get('job'):
+                    self._kwok_jobs.add(target['labels']['job'])
             elif pool == 'serviceMonitor/monitoring/kube-state-metrics/0':
                 ksm.append(target)
         if allow_empty_kwok and not nodes:
@@ -321,12 +335,69 @@ class Collector:
                 self.require_metrics(available)
             for metric, results in batches.items():
                 self.validate_source_samples(metric, results, start_time, end_time)
+            gaps = self.find_sample_gaps(batches)
             os.makedirs(output_dir, exist_ok=True)
             for metric, results in batches.items():
                 self._write(output_dir, metric, results)
+            # Counted only once the batch is written, so a retry never double counts.
+            for key, timestamp in gaps:
+                self._gap_points += 1
+                self._gap_series.add(key)
+                self._gap_instants[timestamp] += 1
+            self.collect_scrape_health(start_time, end_time, output_dir)
         except (CollectionError, KeyError, TypeError, ValueError, OSError) as error:
             self.errors.append(dict(start=start_time, end=end_time, error=str(error)))
             raise CollectionError(f'collection {start_time}..{end_time}: {error}') from error
+
+    def find_sample_gaps(self, batches):
+        """Grid points missing inside a KWOK usage series, including across batches.
+
+        A pod's usage series exists for its whole life, so a point missing
+        between two present ones means that scrape did not reach Prometheus.
+        A series that ends (pod deleted) is not a gap.
+        """
+        gaps = []
+        for metric in sorted(USAGE_METRICS & batches.keys()):
+            for result in batches[metric]:
+                if result['metric'].get('job') not in self._kwok_jobs:
+                    continue
+                key = (metric, tuple(sorted(result['metric'].items())))
+                previous = self._last_written.get(key)
+                times = sorted({float(timestamp) for timestamp, _ in result['values']})
+                times = [t for t in times if previous is None or t > previous]
+                sequence = ([previous] if previous is not None else []) + times
+                for before, after in zip(sequence, sequence[1:]):
+                    missing = round((after - before) / self.step) - 1
+                    gaps.extend((key, round(before + index * self.step, 3)) for index in range(1, missing + 1))
+        return gaps
+
+    def gap_summary(self, origin_unix=None, speed_factor=1, worst=10):
+        """Compact report of missing KWOK usage points for run.json."""
+        def instant(timestamp, series):
+            item = dict(timestamp=timestamp, series=series)
+            if origin_unix is not None:
+                item['logical'] = round((timestamp - origin_unix) * speed_factor, 3)
+            return item
+        return dict(missing_points=self._gap_points, series=len(self._gap_series),
+                    instants=len(self._gap_instants),
+                    worst=[instant(t, n) for t, n in sorted(self._gap_instants.items(),
+                                                            key=lambda item: (-item[1], item[0]))[:worst]])
+
+    def collect_scrape_health(self, start_time, end_time, output_dir):
+        """Best-effort export of per-node KWOK scrape outcome; never blocks collection."""
+        if not self._kwok_jobs:
+            return
+        selector = '|'.join(re.escape(job) for job in sorted(self._kwok_jobs))
+        selector = selector.replace('\\', '\\\\').replace('"', '\\"')
+        for name, metric in KWOK_HEALTH_QUERIES.items():
+            try:
+                results = self.request_metrics(f'{metric}{{job=~"{selector}"}}', start_time, end_time)
+            except CollectionError as error:
+                # One warning per query; the log keeps each failure.
+                self.log(f'[WARN] KWOK scrape health query failed: {error}')
+                self.warnings.add(f'KWOK scrape health unavailable for some batches ({name})')
+                continue
+            self._write(output_dir, name, results)
 
     def archive(self, output_dir, finalize=None):
         """

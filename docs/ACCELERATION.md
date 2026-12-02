@@ -147,6 +147,21 @@ samples and HTTP errors remain collection errors. `run.json` collection metadata
 includes expected/live node counts and `kwok_targets_not_required`. Autoscaler
 modes retain their existing target policy.
 
+Freshness checks only the points Prometheus returns. A KWOK scrape that fails
+leaves a staleness marker, so that node's usage series are simply absent from
+the grid point until the next successful scrape, and the cluster sum dips. The
+collector therefore counts grid points missing inside each KWOK usage series,
+including across batch boundaries; a series that ends (pod deleted) is not a
+gap. Missing points cannot be recovered, so the batch is still exported, and
+the run records `collection.sample_gaps` (missing points, series, instants and
+the worst instants with their logical time) plus a collector error. Each
+per-node ServiceMonitor sets the target label `kwok_node`, so `up` and
+`scrape_duration_seconds` of different nodes no longer collide; they are
+exported as `kwok_up.csv` and `kwok_scrape_duration_seconds.csv` on a
+best-effort basis (a failed query is a warning). KWOK usage CSVs gain the
+`kwok_node` column. Observed before this check: 30 gap instants at 5× and 3 at
+2× on the m4t 1h trace, none in the original Klue.
+
 Freshness uses each series' effective Prometheus scrape interval plus timeout,
 with a 1 ms numerical tolerance, both before replay and during historical export.
 The collector matches `job` and `instance`, disambiguating by `endpoint`,
