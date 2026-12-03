@@ -85,8 +85,17 @@ class PodsMapping:
                                        f'expected {count} pods, none were created at setup',
                                        namespace=key[0], owner=key[1], expected=int(count))
                 continue
-            if len(pods) != count or len(set(pods)) != len(pods):
-                raise ValueError(f'Pod coverage for {key}: expected {count}, found {len(pods)} (must be unique)')
+            if len(set(pods)) != len(pods):
+                raise ValueError(f'Pod coverage for {key}: duplicate pod names')
+            if len(pods) != count:
+                # As in the original Klue: place the pods that exist, in
+                # allocation order. Surplus pods keep no initial placement and
+                # missing ones leave allocation slots empty.
+                self.log(f'[WARNING] Partial initial placement for {key}: expected {count} pods, found {len(pods)}')
+                if self.issue_handler:
+                    self.issue_handler(f'Partial initial placement for {key[0]}/{key[1]}: '
+                                       f'expected {count} pods, found {len(pods)}',
+                                       namespace=key[0], owner=key[1], expected=int(count), found=len(pods))
             available[key] = iter(pods)
         rows = []
         for _, row in self.pods_allocation.iterrows():
@@ -94,7 +103,10 @@ class PodsMapping:
             if key not in available:
                 continue
             for _ in range(row['pods_count']):
-                rows.append(dict(pod=next(available[key]), namespace=row['namespace'], node=row['node']))
+                name = next(available[key], None)
+                if name is None:
+                    break
+                rows.append(dict(pod=name, namespace=row['namespace'], node=row['node']))
         result = pd.DataFrame(rows, columns=['pod', 'namespace', 'node'])
         if result[['namespace', 'pod']].duplicated().any():
             raise ValueError('Pod belongs to more than one allocation owner')
