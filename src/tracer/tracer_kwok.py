@@ -7,6 +7,23 @@ import json
 import pandas as pd
 from util.k8s_object_generator import K8SObjectGenerator
 
+# Columns each input CSV must provide. Traces carry dozens of node labels the
+# tracer never reads, and loading them made large traces exhaust memory.
+TRACE_COLUMNS = {
+    "kube_pod_container_resource_requests": ["timestamp", "pod", "namespace", "value", "resource", "node"],
+    "kube_pod_container_resource_limits": ["timestamp", "pod", "namespace", "value", "resource", "node"],
+    "container_cpu_usage_seconds_total": ["timestamp", "namespace", "pod", "container", "value",
+                                          "node_kubernetes_io_instance_type", "kubernetes_io_hostname"],
+    "container_memory_usage_bytes": ["timestamp", "namespace", "pod", "container", "value"],
+    "kube_pod_owner": ["timestamp", "namespace", "pod", "owner_name", "owner_kind"],
+    "kube_pod_status_phase": ["timestamp", "namespace", "pod", "phase", "value"],
+    "kube_replicaset_owner": ["timestamp", "namespace", "replicaset", "owner_kind", "owner_name"],
+    "hpa_spec_max_replicas": ["timestamp", "value", "horizontalpodautoscaler", "namespace"],
+    "hpa_spec_min_replicas": ["timestamp", "value", "horizontalpodautoscaler", "namespace"],
+    "hpa_target_metric": ["timestamp", "value", "metric_name", "horizontalpodautoscaler",
+                          "namespace", "metric_target_type"],
+}
+
 class TracerKWOKOnly:
     """
     Processes Kubernetes pod and node metrics to generate structured trace and
@@ -51,16 +68,9 @@ class TracerKWOKOnly:
         Logs an informational message before loading the data.
         """
         self.log("[INFO] Loading data from CSV files.")
-        self.kube_pod_container_resource_requests = pd.read_csv(self.kube_pod_container_resource_requests_path)
-        self.kube_pod_container_resource_limits = pd.read_csv(self.kube_pod_container_resource_limits_path)
-        self.container_cpu_usage_seconds_total = pd.read_csv(self.container_cpu_usage_seconds_total_path)
-        self.container_memory_usage_bytes = pd.read_csv(self.container_memory_usage_bytes_path)
-        self.kube_pod_owner = pd.read_csv(self.kube_pod_owner_path)
-        self.kube_pod_status_phase = pd.read_csv(self.kube_pod_status_phase_path)
-        self.kube_replicaset_owner = pd.read_csv(self.kube_replicaset_owner_path)
-        self.hpa_spec_max_replicas = pd.read_csv(self.hpa_spec_max_replicas_path)
-        self.hpa_spec_min_replicas = pd.read_csv(self.hpa_spec_min_replicas_path)
-        self.hpa_target_metric = pd.read_csv(self.hpa_target_metric_path)
+        for name, columns in TRACE_COLUMNS.items():
+            path = getattr(self, f"{name}_path")
+            setattr(self, name, pd.read_csv(path, usecols=columns))
 
 
     def normalize_timestamps(self, dfs_list):
