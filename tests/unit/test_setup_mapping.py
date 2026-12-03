@@ -51,24 +51,48 @@ def test_namespace_coverage_and_stable_destinations(mapping):
     assert pd.read_csv(mapper.PODS_AND_NODES_PATH).to_dict('records') == expected
 
 
-@pytest.mark.parametrize('case', ['missing', 'excess', 'wrong-namespace', 'wrong-owner', 'duplicate'])
-def test_incomplete_mapping_never_published(mapping, case):
+def test_duplicate_pod_names_never_published(mapping):
     mapper, frame = mapping
-    pods = mapper.k8s_api.list_pod_for_all_namespaces.return_value.items
-    if case == 'missing':
-        pods.pop(0)
-    elif case == 'excess':
-        pods.append(pod('a', 'extra', 'owner'))
-    elif case == 'wrong-namespace':
-        pods[0].metadata.namespace = 'other'
-    elif case == 'wrong-owner':
-        pods[0].metadata.labels['deployment'] = 'other'
-    else:
-        pods[0].metadata.name = 'p1'
+    mapper.k8s_api.list_pod_for_all_namespaces.return_value.items[0].metadata.name = 'p1'
     with pytest.raises(ValueError, match='Pod coverage'):
         mapper.run()
     assert not Path(mapper.PODS_AND_NODES_PATH).exists()
     pd.testing.assert_frame_equal(pd.read_csv(mapper.PODS_ALLOCATION_PATH), frame)
+
+
+@pytest.mark.parametrize('case', ['missing', 'wrong-namespace', 'wrong-owner'])
+def test_fewer_pods_than_allocated_fill_slots_in_order_like_original_klue(mapping, case):
+    mapper, frame = mapping
+    pods = mapper.k8s_api.list_pod_for_all_namespaces.return_value.items
+    if case == 'missing':
+        pods.pop(0)
+    elif case == 'wrong-namespace':
+        pods[0].metadata.namespace = 'other'
+    else:
+        pods[0].metadata.labels['deployment'] = 'other'
+    mapper.issue_handler = Mock()
+    expected = [dict(pod='p1', namespace='a', node='fake-a'),
+                dict(pod='p1', namespace='b', node='fake-b')]
+    assert mapper.run().to_dict('records') == expected
+    assert pd.read_csv(mapper.PODS_AND_NODES_PATH).to_dict('records') == expected
+    mapper.issue_handler.assert_called_once()
+    assert mapper.issue_handler.call_args.kwargs == dict(namespace='a', owner='owner', expected=2, found=1)
+
+
+def test_terminated_pods_counted_at_setup_stay_unplaced_like_original_klue(mapping):
+    # A trace sample may list Succeeded/Failed pods of an owner: setup creates
+    # them as replicas, but only the running one has an allocation slot.
+    mapper, frame = mapping
+    pods = mapper.k8s_api.list_pod_for_all_namespaces.return_value.items
+    pods += [pod('b', 'p2', 'owner'), pod('b', 'p0', 'owner')]
+    mapper.issue_handler = Mock()
+    expected = [dict(pod='p1', namespace='a', node='fake-a'),
+                dict(pod='p2', namespace='a', node='fake-b'),
+                dict(pod='p0', namespace='b', node='fake-b')]
+    assert mapper.run().to_dict('records') == expected
+    assert pd.read_csv(mapper.PODS_AND_NODES_PATH).to_dict('records') == expected
+    mapper.issue_handler.assert_called_once()
+    assert mapper.issue_handler.call_args.kwargs == dict(namespace='b', owner='owner', expected=1, found=3)
 
 
 @pytest.mark.parametrize('case', ['missing-node', 'wrong-type', 'conflicting-type', 'negative', 'fractional', 'empty', 'no-column'])
@@ -136,12 +160,3 @@ def test_owner_never_created_is_skipped_like_original_klue(mapping):
     assert pd.read_csv(mapper.PODS_AND_NODES_PATH).to_dict('records') == expected
     mapper.issue_handler.assert_called_once()
     assert mapper.issue_handler.call_args.kwargs == dict(namespace='a', owner='orphan-rs', expected=2)
-
-
-def test_partially_created_owner_still_fails(mapping):
-    mapper, frame = mapping
-    mapper.k8s_api.list_pod_for_all_namespaces.return_value.items.pop(0)
-    mapper.issue_handler = Mock()
-    with pytest.raises(ValueError, match='Pod coverage'):
-        mapper.run()
-    mapper.issue_handler.assert_not_called()

@@ -150,8 +150,11 @@ and KWOK Running/Ready within 600 real seconds. These limits are never divided b
 F; timeout stops preparation with the missing resources recorded. Usage must be
 acknowledged and metrics readiness confirmed before the shared replay origin.
 
-Initial placement matches pods by namespace and workload owner, validates full
-allocation coverage, and confirms each mapped `spec.nodeName` through a shared
+Initial placement matches pods by namespace and workload owner and, as in the
+original Klue, places the pods that exist in allocation order: surplus pods (for
+example Succeeded/Failed pods counted as replicas at setup) stay unplaced and
+missing ones leave slots empty, each recorded as a `run.json` warning. It
+confirms each mapped `spec.nodeName` through a shared
 list/watch before continuing. Binds use `min(8, ceil(F))` workers (one at 1×),
 without changing client QPS or burst. The scheduler has a global 600-real-second
 deadline, bounded transient retries and cancellation; an incorrect destination,

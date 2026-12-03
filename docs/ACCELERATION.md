@@ -373,6 +373,9 @@ extra fake nodes. NodeClaims resolve their destination via `status.nodeName`.
 Pod creation requires exact per-namespace/workload-owner coverage, using the
 `deployment` label produced by the trace generator. Pre-existing workload pods
 cannot satisfy creation. Other owners/namespaces cannot fill missing coverage.
+Initial placement follows the original Klue: when an owner has more or fewer
+pods than allocation slots, the existing pods fill the slots in order and a
+`pods_mapping` warning is recorded; only duplicate pod names stop preparation.
 Creation accepts Pending pods before custom binds. Afterwards the same pod UIDs
 must appear on the mapped nodes, Running with a True Ready condition, before
 replay. Setup uses 600-real-second global deadlines for node convergence, pod
