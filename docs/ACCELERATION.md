@@ -378,7 +378,7 @@ pods than allocation slots, the existing pods fill the slots in order and a
 `pods_mapping` warning is recorded; only duplicate pod names stop preparation.
 Creation accepts Pending pods before custom binds. Afterwards the same pod UIDs
 must appear on the mapped nodes, Running with a True Ready condition, before
-replay. Setup uses 600-real-second global deadlines for node convergence, pod
+replay; surplus pods without a destination stay Pending and are not awaited. Setup uses 600-real-second global deadlines for node convergence, pod
 creation and post-bind operational readiness, with bounded API requests. They
 are not scaled by F or used as target durations; expiry fails with pending
 identities. These are initial limits whose sufficiency needs reference-machine
