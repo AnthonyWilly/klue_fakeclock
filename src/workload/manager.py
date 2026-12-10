@@ -467,11 +467,15 @@ class WorkloadManager:
             time.sleep(min(2, max(0, deadline - time.monotonic())))
 
     def wait_pods_operational(self, mapping_path=PodsMapping.PODS_AND_NODES_PATH):
-        """Confirm the same pods on their mapped nodes and KWOK Running/Ready."""
+        """Confirm the same pods on their mapped nodes and KWOK Running/Ready.
+
+        Created pods without a destination (surplus pods of a partial initial
+        placement) are left unplaced, as in the original Klue.
+        """
         with open(mapping_path, newline='') as source:
             rows = list(csv.DictReader(source))
         destinations = {(row['namespace'], row['pod']): row['node'] for row in rows}
-        if len(destinations) != len(rows) or set(destinations) != set(self.created_pods):
+        if len(destinations) != len(rows) or not set(destinations) <= set(self.created_pods):
             raise RuntimeError('Initial placement differs from created workload pods')
         deadline = time.monotonic() + self.SCHEDULING_TIMEOUT
         pending = sorted(destinations)
@@ -483,8 +487,8 @@ class WorkloadManager:
                 _request_timeout=min(10, remaining)).items)
             pods = {(pod.metadata.namespace, pod.metadata.name): pod
                     for entries in grouped.values() for pod in entries}
-            if set(pods) - set(destinations):
-                raise RuntimeError(f'Unexpected workload pods after binds: {sorted(set(pods) - set(destinations))}')
+            if set(pods) - set(self.created_pods):
+                raise RuntimeError(f'Unexpected workload pods after binds: {sorted(set(pods) - set(self.created_pods))}')
             pending = []
             for key, node in destinations.items():
                 pod = pods.get(key)
