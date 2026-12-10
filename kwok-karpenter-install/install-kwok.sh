@@ -23,6 +23,8 @@ kubectl apply -f configuration-files/usage-metrics.yaml
 minikube addons enable metrics-server
 
 kubectl delete clusterresourceusage usage-from-annotation --ignore-not-found=true
+# Usage comes from pod annotations through a single ClusterResourceUsage.
+kubectl apply -f "$SCRIPT_DIR/configuration-files/usage-from-annotation.yaml" || exit $?
 
 # Release runs the controller as BestEffort; reserve CPU so metrics scrapes
 # survive the pod and usage bursts of accelerated replay.

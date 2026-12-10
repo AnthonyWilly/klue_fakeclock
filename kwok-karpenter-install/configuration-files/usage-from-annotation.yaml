@@ -1,0 +1,24 @@
+# One ClusterResourceUsage for every pod. The usage manager writes each
+# emulated pod's usage into its annotations; KWOK reads them here. KWOK lists
+# and converts every ClusterResourceUsage on each usage lookup, so one object
+# per pod made each scrape quadratic in the number of pods.
+# Keep the annotation keys in sync with src/util/k8s_objects/pod_usage_annotations.py.
+kind: ClusterResourceUsage
+apiVersion: kwok.x-k8s.io/v1alpha1
+metadata:
+  name: klue-usage-from-annotation
+spec:
+  usages:
+  - usage:
+      cpu:
+        expression: |
+          "klue.io/usage-container" in pod.metadata.annotations
+          && pod.metadata.annotations["klue.io/usage-container"] == container.name
+          ? Quantity(pod.metadata.annotations["klue.io/usage-cpu"])
+          : Quantity("0")
+      memory:
+        expression: |
+          "klue.io/usage-container" in pod.metadata.annotations
+          && pod.metadata.annotations["klue.io/usage-container"] == container.name
+          ? Quantity(pod.metadata.annotations["klue.io/usage-memory"])
+          : Quantity("0")

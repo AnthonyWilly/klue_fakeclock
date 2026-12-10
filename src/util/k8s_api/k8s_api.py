@@ -63,6 +63,9 @@ class K8SAPI:
             label_selector=label_selector, **kwargs
         )
 
+    def patch_namespaced_pod(self, name, namespace, body, **kwargs):
+        return self.v1.patch_namespaced_pod(name=name, namespace=namespace, body=body, **kwargs)
+
     # Deployments
     def read_namespaced_deployment(self, name, namespace, **kwargs):
         return self.apps_v1.read_namespaced_deployment(name=name, namespace=namespace, **kwargs)

@@ -8,7 +8,7 @@ import threading
 
 from kubernetes.client.rest import ApiException
 from util.k8s_api.k8s_api import K8SAPI
-from util.k8s_objects.cluster_resource_usage_generator import ClusterResourceUsageGenerator
+from util.k8s_objects import pod_usage_annotations
 from workload.usage.event_dispatcher import EventDispatcher, FairExecutor
 from workload.usage.resource_cache import ResourceCache, is_live_pod, pod_limits
 from workload.usage.usage_assignment import UsageAssignmentEngine
@@ -18,7 +18,7 @@ from workload.usage.usage_tracking import (APPLIED, CANCELLED, EMPTY, FAILED, TA
 
 class UsageManager(multiprocessing.Process):
     """
-    Background process responsible for managing KWOK ClusterResourceUsage objects.
+    Background process responsible for the usage KWOK reports for emulated pods.
 
     - Receives set-usage events with real pod-level usage snapshots.
     - Tracks workloads by (namespace, name).
@@ -27,11 +27,12 @@ class UsageManager(multiprocessing.Process):
         1. a new set-usage event arrives; or
         2. the cache reports a relevant change of a tracked workload.
     - Delegates usage distribution to UsageAssignmentEngine.
-    - Applies the returned assignment as one ClusterResourceUsage per emulated pod.
+    - Applies the returned assignment as usage annotations on each emulated pod,
+      read by the single klue-usage-from-annotation ClusterResourceUsage.
 
     Events and reconciliations of one (namespace, workload) run in FIFO order,
     one at a time; independent workloads run on ``event_workers`` threads. All
-    ClusterResourceUsage mutations share one pool of ``API_CONCURRENCY`` calls.
+    usage annotation patches share one pool of ``API_CONCURRENCY`` calls.
     """
 
     TIME_OUT = 200
@@ -45,10 +46,6 @@ class UsageManager(multiprocessing.Process):
     # Real time accepted events get to finish after a failure or interruption.
     CANCEL_TIMEOUT = 5
     WRITER_STOP_TIMEOUT = 5
-
-    CRU_GROUP = "kwok.x-k8s.io"
-    CRU_VERSION = "v1alpha1"
-    CRU_PLURAL = "clusterresourceusages"
 
     def __init__(self, queue, reconcile_interval_seconds=RECONCILE_INTERVAL_SECONDS, status_queue=None,
                  event_workers=1):
@@ -70,8 +67,9 @@ class UsageManager(multiprocessing.Process):
         # (namespace, workload_name) -> {(namespace, emulated_pod_name), ...}
         self.last_emulated_pods = {}
 
-        # (namespace, workload_name) -> set(cru_name)
-        self.managed_crus_by_workload = {}
+        # (namespace, workload_name) -> {(namespace, emulated_pod_name), ...}
+        # pods whose usage annotations this manager set
+        self.managed_pods_by_workload = {}
 
         # (namespace, workload_name) -> cache signature committed with the
         # last successful assignment.
@@ -83,8 +81,6 @@ class UsageManager(multiprocessing.Process):
         # Workloads with a periodic reconciliation queued and not yet started.
         self.queued_reconciliations = set()
 
-        # set(cru_name)
-        self.existing_crus = set()
         # Guards the containers above. Each workload's entries are only changed
         # by its own serialized task; the lock protects the shared containers.
         self.state_lock = threading.RLock()
@@ -126,7 +122,6 @@ class UsageManager(multiprocessing.Process):
         try:
             self.k8s_api = K8SAPI(timeout=self.TIME_OUT)
             self.assignment_engine = UsageAssignmentEngine()
-            self.cru_generator = ClusterResourceUsageGenerator()
             self.api_lock = threading.Lock()
             self.resource_cache = ResourceCache(
                 self.k8s_api.v1.list_pod_for_all_namespaces,
@@ -521,42 +516,33 @@ class UsageManager(multiprocessing.Process):
 
         namespace, workload_name = workload_key
 
-        desired_crus = set()
+        desired_pods = set()
         pending = []
 
         for pod_key, usage in assignment.items():
             pod_namespace, pod_name = pod_key
 
-            # Static quantities avoid compiling a new CEL expression per sample.
+            # Static quantities keep the shared CEL expression free of arithmetic.
             cpu = f'{int(round(usage.get("cpu") * 1_000_000))}u'
             memory = str(int(round(usage.get("memory"))))
-            cru_name = f"usage-{pod_namespace}-{pod_name}"
-            
-            desired_crus.add(cru_name)
 
-            body = self.cru_generator.generate_cluster_resource_usage(
-                cru_name=cru_name,
-                namespace=pod_namespace,
-                pod_name=pod_name,
-                container=workload_name,
-                cpu=cpu,
-                memory=memory,
-            )
+            desired_pods.add(pod_key)
+            body = pod_usage_annotations.usage_patch(container=workload_name, cpu=cpu, memory=memory)
 
             self.log(
                 f"[INFO] Applying usage for {pod_namespace}/{pod_name}: "
                 f"cpu={cpu}, memory={memory}"
             )
-            pending.append((cru_name, body))
+            pending.append((pod_key, body))
 
-        self.run_mutations(workload_key, [(self.apply_cru, name, body) for name, body in pending])
+        self.run_mutations(workload_key, [(self.apply_usage, key, body) for key, body in pending])
 
-        self.delete_stale_crus(workload_key, desired_crus)
+        self.clear_stale_usage(workload_key, desired_pods)
         with self.state_lock:
-            self.managed_crus_by_workload[workload_key] = desired_crus
+            self.managed_pods_by_workload[workload_key] = desired_pods
 
     def run_mutations(self, workload_key, calls):
-        """Run CRU mutations on the shared bounded writer and wait for all of them.
+        """Run usage mutations on the shared bounded writer and wait for all of them.
 
         The first failure is raised only after every call finished, so no write
         of this workload is still in flight when its outcome is reported.
@@ -606,60 +592,45 @@ class UsageManager(multiprocessing.Process):
     # K8s API calls
     # --------------------------------------------------
 
-    def apply_cru(self, cru_name, body):
+    def apply_usage(self, pod_key, body):
         """
-        Create or patch a ClusterResourceUsage object.
+        Patch the usage annotations of one emulated pod.
+
+        A pod deleted after the cache observed it needs no usage; the cache
+        reports the deletion and the workload is reconciled again.
         """
 
+        namespace, name = pod_key
         try:
-            with self.state_lock:
-                exists = cru_name in self.existing_crus
-            if exists:
-                self.api_call('patch-usage', self.k8s_api.patch_cluster_custom_object,
-                    group=self.CRU_GROUP,
-                    version=self.CRU_VERSION,
-                    plural=self.CRU_PLURAL,
-                    name=cru_name,
-                    body=body,
-                )
-            else:
-                self.api_call('create-usage', self.k8s_api.create_infrastructure_object,
-                    body=body,
-                    group=self.CRU_GROUP,
-                    version=self.CRU_VERSION,
-                    plural=self.CRU_PLURAL,
-                )
-                with self.state_lock:
-                    self.existing_crus.add(cru_name)
-
+            self.api_call('patch-usage', self.k8s_api.patch_namespaced_pod,
+                name=name,
+                namespace=namespace,
+                body=body,
+            )
         except ReplayFidelityError:
             raise
-        except Exception as e:
-            raise RuntimeError(f"Failed to apply usage for CRU {cru_name}: {e}") from e
-
-    def delete_cru(self, cru_name):
-        """
-        Delete a ClusterResourceUsage object.
-        """
-        
-        try:
-            self.api_call('delete-usage', self.k8s_api.delete_cluster_custom_object,
-                group=self.CRU_GROUP,
-                version=self.CRU_VERSION,
-                plural=self.CRU_PLURAL,
-                name=cru_name,
-            )
-            self.log(f"[INFO] Deleted CRU {cru_name}")
-            with self.state_lock:
-                self.existing_crus.discard(cru_name)
-
         except ApiException as e:
-            if e.status == 404:  # if 404, then CRU already no longer exists
-                with self.state_lock:
-                    self.existing_crus.discard(cru_name)
-            else:
-                raise
+            if e.status != 404:
+                raise RuntimeError(f"Failed to apply usage for pod {namespace}/{name}: {e}") from e
+        except Exception as e:
+            raise RuntimeError(f"Failed to apply usage for pod {namespace}/{name}: {e}") from e
 
+    def clear_usage(self, pod_key):
+        """
+        Remove the usage annotations of one pod; a deleted pod has none left.
+        """
+
+        namespace, name = pod_key
+        try:
+            self.api_call('clear-usage', self.k8s_api.patch_namespaced_pod,
+                name=name,
+                namespace=namespace,
+                body=pod_usage_annotations.clear_patch(),
+            )
+            self.log(f"[INFO] Cleared usage for {namespace}/{name}")
+        except ApiException as e:
+            if e.status != 404:
+                raise
 
     def deployment_exists(self, namespace, name):
         """Authoritative read used only to confirm a deployment absent from the cache."""
@@ -698,31 +669,31 @@ class UsageManager(multiprocessing.Process):
     # Clean-up
     # --------------------------------------------------
 
-    def delete_stale_crus(self, workload_key, desired_crus):
+    def clear_stale_usage(self, workload_key, desired_pods):
         """
-        Delete CRUs previously managed for this workload that are no longer
-        needed after a pod-set change.
+        Clear the usage of pods previously managed for this workload that no
+        longer receive usage after a pod-set change.
         """
 
         with self.state_lock:
-            previous_crus = self.managed_crus_by_workload.get(workload_key, set())
-        stale_crus = previous_crus - desired_crus
+            previous_pods = self.managed_pods_by_workload.get(workload_key, set())
+        stale_pods = previous_pods - desired_pods
 
-        self.run_mutations(workload_key, [(self.delete_cru, name) for name in sorted(stale_crus)])
+        self.run_mutations(workload_key, [(self.clear_usage, key) for key in sorted(stale_pods)])
 
 
     def cleanup_workload(self, workload_key):
         """
-        Remove all related state and CRUs for a workload.
+        Remove all related state and usage annotations for a workload.
         """
         with self.state_lock:
-            managed = sorted(self.managed_crus_by_workload.get(workload_key, set()))
-        self.run_mutations(workload_key, [(self.delete_cru, name) for name in managed])
+            managed = sorted(self.managed_pods_by_workload.get(workload_key, set()))
+        self.run_mutations(workload_key, [(self.clear_usage, key) for key in managed])
 
         with self.state_lock:
             self.last_usage_actions.pop(workload_key, None)
             self.last_emulated_pods.pop(workload_key, None)
             self.last_signatures.pop(workload_key, None)
             self.retry_workloads.discard(workload_key)
-            self.managed_crus_by_workload.pop(workload_key, None)
+            self.managed_pods_by_workload.pop(workload_key, None)
         self.assignment_engine.cleanup_workload(workload_key)

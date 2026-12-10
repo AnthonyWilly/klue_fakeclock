@@ -27,8 +27,13 @@ The usage worker keeps FIFO order per workload, not globally. Events of one
 arrival order; independent workloads run on `min(8, ceil(F))` event workers
 (one at 1×, two at 2×), served round-robin so a long backlog of one workload
 does not delay the others. An event's usage replaces the workload's previous
-usage only when the event starts. All ClusterResourceUsage creates, patches and
-deletes, including cleanup and periodic reconciliation, share one limit of four
+usage only when the event starts. Usage reaches KWOK as annotations on each
+emulated pod (`klue.io/usage-container`, `klue.io/usage-cpu`,
+`klue.io/usage-memory`), read by the single `klue-usage-from-annotation`
+ClusterResourceUsage. KWOK lists and converts every ClusterResourceUsage on
+each usage lookup, so one object per pod made every scrape quadratic in the
+number of pods. All usage annotation patches and clears, including cleanup and
+periodic reconciliation, share one limit of four
 concurrent calls, also served round-robin per workload; every write of an event
 must finish before the event is acknowledged. A periodic reconciliation still
 queued for a workload is not queued again.
