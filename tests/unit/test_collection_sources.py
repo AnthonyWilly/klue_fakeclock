@@ -224,3 +224,31 @@ def test_equivalent_kwok_node_targets_and_real_timeout(tmp_path):
     queries(collector, kwok_age=8.502)
     with pytest.raises(CollectionError, match='max_age=8.5'):
         collector.collect(1000, 1000, tmp_path / 'csv')
+
+
+def test_readiness_measures_age_at_query_evaluation_not_wall_clock(tmp_path):
+    # Slow HTTP round trips and parsing of thousands of series must not turn
+    # a fresh sample stale: Prometheus evaluated the query at t=1000.
+    collector, data = setup_sources(tmp_path, 10)
+    collector.api = lambda endpoint, params: data if endpoint == 'targets' else {
+        'result': [dict(metric=s['metric'], value=s['values'][0]) for s in vectors(params['query'][10:-1])]}
+    assert collector.wait_ready(collector.intervals, timeout=0, unix_time=lambda: 1000 + 60) == {
+        'kwok': 1.5, 'kube_state_metrics': 3.0}
+
+
+def test_readiness_timeout_reports_the_last_real_failure(tmp_path):
+    collector, data = setup_sources(tmp_path, 10)
+    calls = []
+    def api(endpoint, params):
+        if endpoint == 'targets':
+            return data
+        calls.append(endpoint)
+        if len(calls) > 1:
+            raise CollectionError('real HTTP collection deadline exceeded')
+        return {'result': [dict(metric=s['metric'], value=s['values'][0])
+                           for s in vectors(params['query'][10:-1], kwok_age=60)]}
+    collector.api = api
+    now = [0]
+    with pytest.raises(CollectionError, match='deadline exceeded; last readiness failure: .*stale scrape'):
+        collector.wait_ready(collector.intervals, timeout=1, monotonic=lambda: now[0],
+                             wait=lambda seconds: now.__setitem__(0, now[0] + seconds))

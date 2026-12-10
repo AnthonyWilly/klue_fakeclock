@@ -235,6 +235,7 @@ class Collector:
         self.request_deadline = time.monotonic() + timeout
         try:
             deadline = monotonic() + timeout
+            last_error = None
             while True:
                 try:
                     self.targets(intervals, nodes)
@@ -246,7 +247,11 @@ class Collector:
                             for item in values:
                                 value = item.get('value')
                                 origin, policy = self.source_policy(item['metric'])
-                                self.validate_source_age(metric, origin, policy, unix_time(),
+                                # Age at the query's evaluation time, like the
+                                # collection grid: the HTTP round trip and the
+                                # parsing of thousands of series are not scrape lag.
+                                evaluated = float(value[0]) if value else unix_time()
+                                self.validate_source_age(metric, origin, policy, evaluated,
                                                          float(value[1]) if value else None)
                             if values:
                                 available.add(metric)
@@ -254,7 +259,11 @@ class Collector:
                     return dict(self.effective_intervals)
                 except (CollectionError, KeyError, TypeError, ValueError) as error:
                     if monotonic() >= deadline:
-                        raise CollectionError(f'observability readiness timed out: {error}') from error
+                        # The deadline often expires inside a request; keep the
+                        # condition that actually kept readiness from passing.
+                        cause = f'{error}; last readiness failure: {last_error}' if last_error else error
+                        raise CollectionError(f'observability readiness timed out: {cause}') from error
+                    last_error = error
                     wait(min(1, max(0, deadline - monotonic())))
         finally:
             self.request_deadline = previous_deadline
