@@ -25,9 +25,6 @@ def test_fresh_setup_waits_for_prometheus_and_propagates_timeout(tmp_path, fail_
         stub = install / name
         stub.write_text('#!/bin/sh\nexit 0\n')
         stub.chmod(0o755)
-    grafana = install / 'configuration-files/grafana'
-    grafana.mkdir(parents=True)
-    (grafana / 'grafana-configmap.yml').write_text('placeholder')
     bindir = tmp_path / 'bin'
     bindir.mkdir()
     calls = tmp_path / 'calls.jsonl'
@@ -73,8 +70,14 @@ elif name == 'envsubst':
     assert phases['prometheus_ready']['result'] == ('failed' if fail_creation else 'completed')
     assert phases['prometheus_ready']['failed'] == int(fail_creation)
     assert all(phase['parent'] == 'external_setup' and phase['duration_real'] >= 0 for phase in phases.values())
-    assert ('configure_grafana' in phases) != fail_creation
+    assert 'configure_grafana' not in phases
     commands = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert not any(command[0] in ('minikube', 'envsubst') for command in commands)
+    alertmanager = ['kubectl', '-n', 'monitoring', 'patch', 'alertmanager', 'main', '--type=merge',
+                    '--patch-file', str(install / 'configuration-files/alertmanager-replicas.yaml')]
+    grafana = ['kubectl', '-n', 'monitoring', 'scale', 'deployment', 'grafana', '--replicas=0']
+    manifests = ['kubectl', 'apply', '-f', 'kube-prometheus/manifests/']
+    assert commands.index(manifests) < commands.index(alertmanager) < commands.index(grafana)
     create = ['kubectl', '-n', 'monitoring', 'wait', '--for=create', 'pod/prometheus-k8s-0', '--timeout=300s']
     ready = ['kubectl', '-n', 'monitoring', 'wait', '--for=condition=Ready', 'pod/prometheus-k8s-0', '--timeout=300s']
     assert create in commands
@@ -82,8 +85,6 @@ elif name == 'envsubst':
         assert result.returncode == 23, result.stdout + result.stderr
         assert 'timed out waiting for pod creation' in result.stderr
         assert ready not in commands
-        assert not any(command[0] == 'minikube' for command in commands)
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert commands.index(create) < commands.index(ready)
-        assert ['minikube', 'ip'] in commands
