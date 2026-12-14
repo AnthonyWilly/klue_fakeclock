@@ -203,9 +203,12 @@ the supported whole-millisecond scrape intervals described in the README.
 
 Setup reapplies `kwok-karpenter-install/configuration-files/kube-state-metrics-resources.yaml`
 after the kube-prometheus manifests. This overlay gives kube-state-metrics
-a 100m request and 1000m limit, and its main HTTPS proxy a 100m request and 500m
-limit for CPU and a 64Mi request and 256Mi limit for memory. It preserves the
-kube-state-metrics memory settings and the telemetry proxy. The release's 40m
+a 100m request and 1000m limit for CPU and a 512Mi request and 2Gi limit for
+memory, and its main HTTPS proxy a 100m request and 500m limit for CPU and a
+64Mi request and 256Mi limit for memory. It preserves the telemetry proxy. The
+release's 250Mi kube-state-metrics limit was OOMKilled repeatedly with about
+4,200 emulated pods at 10×, leaving requests, limits and owner metrics
+absent. The release's 40m
 main-proxy limit caused scrape timeouts on a large trace even at 1×, and its
 40Mi memory limit was OOMKilled at 5× (6 s scrapes), leaving KSM gaps. These
 settings provide initial headroom; verify scrape health at each speed factor.
