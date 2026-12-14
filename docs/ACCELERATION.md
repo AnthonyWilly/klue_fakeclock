@@ -215,6 +215,15 @@ settings provide initial headroom; verify scrape health at each speed factor.
 Setup also repairs legacy ServiceMonitor apply metadata before reapplying the
 release manifests. Sampling intervals are updated with a patch of endpoints,
 so server-owned metadata is never saved into the last-applied configuration.
+Setup also patches Prometheus to one replica, Alertmanager to zero replicas
+and scales Grafana to zero, after the release manifests restore their
+defaults, and the minikube cluster runs etcd with `--unsafe-no-fsync`. Usage
+reaches KWOK as pod annotations, so every usage change is a pod PATCH and an
+etcd write; at 10× on a large trace these writes and CPU contention set the
+replay pace. Collection queries a single Prometheus through the
+ClientIP-affine Service and never reads alerts or dashboards, and etcd
+durability only matters if the disposable cluster crashes mid-run, so none
+of this changes the reported or collected values.
 On a fresh cluster, setup waits up to 300 real seconds for the operator to
 create the Prometheus pod, then up to 300 real seconds for it to become Ready.
 Failures remain visible in the execution log and stop setup with a nonzero code.
