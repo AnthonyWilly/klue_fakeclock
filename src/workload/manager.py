@@ -15,7 +15,7 @@ from util.k8s_object_applier import KubernetesObjectApplier
 import multiprocessing
 import queue
 import threading
-from workload.usage.usage_manager import UsageManager
+from workload.usage.usage_manager import UsageManager, usage_api_concurrency
 from workload.usage.usage_tracking import UsageTracker
 
 class WorkloadManager:
@@ -49,11 +49,14 @@ class WorkloadManager:
         # Serializes producers only; never needed to consume acknowledgements.
         self.usage_admission_lock = threading.Lock()
         self.usage_status = multiprocessing.Queue()
+        api_concurrency = usage_api_concurrency(self.speed_factor)
         self.usage_manager = UsageManager(self.usage_queue, reconcile_interval_seconds=5 / self.speed_factor,
                                           status_queue=self.usage_status,
-                                          event_workers=self.setup_concurrency)
-        self.usage_progress = dict(api_concurrency=UsageManager.API_CONCURRENCY,
+                                          event_workers=self.setup_concurrency,
+                                          api_concurrency=api_concurrency)
+        self.usage_progress = dict(api_concurrency=api_concurrency,
             event_workers=self.setup_concurrency,
+            skipped={'patch-usage': 0, 'clear-usage': 0},
             admission=dict(limit=self.USAGE_ADMISSION_LIMIT, waits=0, wait_real=0, max_wait_real=0),
             enqueued=0, completed=0, failed=0, pending=0,
             stopped=False, errors=[], late_events=0, max_lag_real=0, total_lag_real=0,
@@ -331,6 +334,9 @@ class WorkloadManager:
             elif kind == 'concurrency':
                 # Requested and observed worker concurrency of the usage process.
                 progress['concurrency'] = message['stats']
+            elif kind == 'skipped':
+                # Writes not issued because they could not change the cluster.
+                progress['skipped'] = message['stats']
             elif kind == 'cache':
                 # Observation counters only; they do not prove usage progress.
                 progress['resource_cache'] = message['stats']

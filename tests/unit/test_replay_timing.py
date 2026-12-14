@@ -299,7 +299,7 @@ def test_usage_process_uses_serialized_interval(monkeypatch):
     monkeypatch.setattr(usage_module.time, 'monotonic', lambda: 100)
     usage.run()
     queue.get.assert_called_once_with(timeout=2.5)
-    usage_module.K8SAPI.assert_called_once_with(timeout=200)
+    usage_module.K8SAPI.assert_called_once_with(timeout=200, pool_size=UsageManager.API_CONCURRENCY + 4)
 
 
 def test_deployment_mutations_return_the_api_response_and_record_identity():

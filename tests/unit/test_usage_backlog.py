@@ -246,7 +246,7 @@ def test_reconciliation_outcomes_distinguish_applied_empty_and_absent_target(cac
     worker.assignment_engine.resolve.return_value = {}
     worker.apply_assignment = Mock()
     assert worker.handle_set_usage_event(event) == EMPTY
-    worker.apply_assignment.assert_called_once_with(('ns', 'app'), {})
+    worker.apply_assignment.assert_called_once_with(('ns', 'app'), {}, {})
 
     worker = worker_with_pods(caches, [], deployment_exists=False)
     worker.apply_assignment = Mock()
@@ -353,7 +353,7 @@ def test_coordinated_event_scaled_to_zero_is_empty_without_reading_the_deploymen
     from workload.usage.usage_tracking import EMPTY
     cache = caches(deployments=[deployment('idle')])
     worker = usage_worker(cache)
-    worker.apply_assignment.side_effect = lambda key, assignment: None
+    worker.apply_assignment.side_effect = lambda key, assignment, pod_uids: None
     outcome = worker.handle_set_usage_event(coordinated_event('idle', dict(uid='d:ns/idle', replicas=0)))
     assert outcome == EMPTY
     worker.k8s_api.read_namespaced_deployment.assert_not_called()

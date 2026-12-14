@@ -18,9 +18,13 @@ class TimedApiClient(client.ApiClient):
 
 
 class K8SAPI:
-    def __init__(self, timeout=120):
+    def __init__(self, timeout=120, pool_size=None):
         configuration = client.Configuration()
         config.load_kube_config(client_configuration=configuration)
+        if pool_size is not None:
+            # Concurrent callers beyond the pool size would open and discard
+            # a connection per request.
+            configuration.connection_pool_maxsize = max(configuration.connection_pool_maxsize, pool_size)
         api_client = TimedApiClient(configuration, timeout)
         self.v1 = client.CoreV1Api(api_client)
         self.apps_v1 = client.AppsV1Api(api_client)

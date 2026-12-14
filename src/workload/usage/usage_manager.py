@@ -15,6 +15,21 @@ from workload.usage.usage_assignment import UsageAssignmentEngine
 from workload.usage.usage_tracking import (APPLIED, CANCELLED, EMPTY, FAILED, TARGET_ABSENT,
                                           ReplayFidelityError)
 
+BASE_API_CONCURRENCY = 4
+MAX_API_CONCURRENCY = 32
+
+
+def usage_api_concurrency(speed_factor):
+    """Usage writers for a speed factor.
+
+    Up to 1x the baseline keeps its four writers. Faster replays issue the
+    same writes in less real time, so writers grow with the factor up to a
+    bound the API server can absorb.
+    """
+    if speed_factor <= 1:
+        return BASE_API_CONCURRENCY
+    return min(MAX_API_CONCURRENCY, math.ceil(BASE_API_CONCURRENCY * speed_factor))
+
 
 class UsageManager(multiprocessing.Process):
     """
@@ -32,11 +47,18 @@ class UsageManager(multiprocessing.Process):
 
     Events and reconciliations of one (namespace, workload) run in FIFO order,
     one at a time; independent workloads run on ``event_workers`` threads. All
-    usage annotation patches share one pool of ``API_CONCURRENCY`` calls.
+    usage annotation patches share one pool of ``api_concurrency`` calls.
+
+    Writes that cannot change the cluster are not issued: a patch whose pod,
+    with the same UID, already holds the exact usage this manager wrote, and a
+    clear for a pod the cache no longer has in the incarnation this manager
+    wrote. Both are counted as skipped.
     """
 
     TIME_OUT = 200
-    API_CONCURRENCY = 4
+    API_CONCURRENCY = BASE_API_CONCURRENCY
+    # Connections beyond the writers: cache watches and deployment reads.
+    EXTRA_CONNECTIONS = 4
     RECONCILE_INTERVAL_SECONDS = 5
     CACHE_READY_TIMEOUT = 120
     CACHE_HEALTH_TIMEOUT = 30
@@ -48,14 +70,17 @@ class UsageManager(multiprocessing.Process):
     WRITER_STOP_TIMEOUT = 5
 
     def __init__(self, queue, reconcile_interval_seconds=RECONCILE_INTERVAL_SECONDS, status_queue=None,
-                 event_workers=1):
+                 event_workers=1, api_concurrency=API_CONCURRENCY):
         super().__init__()
         if not math.isfinite(reconcile_interval_seconds) or reconcile_interval_seconds <= 0:
             raise ValueError("reconciliation interval must be positive and finite")
         if event_workers < 1:
             raise ValueError("usage worker needs at least one event worker")
+        if api_concurrency < 1:
+            raise ValueError("usage worker needs at least one API writer")
         self.queue = queue
         self.event_workers = event_workers
+        self.api_concurrency = api_concurrency
         self.status_queue = status_queue
         self.reconcile_interval_seconds = reconcile_interval_seconds
 
@@ -70,6 +95,18 @@ class UsageManager(multiprocessing.Process):
         # (namespace, workload_name) -> {(namespace, emulated_pod_name), ...}
         # pods whose usage annotations this manager set
         self.managed_pods_by_workload = {}
+
+        # (namespace, pod_name) -> pod UID the usage was last assigned to.
+        # Kept across failed writes: a write in flight may have landed.
+        self.managed_pod_uids = {}
+
+        # (namespace, pod_name) -> (uid, container, cpu, memory) confirmed by a
+        # successful patch. Removed before every write to that pod, so a
+        # failed, rejected or interrupted write leaves no record.
+        self.written_usage = {}
+
+        # Writes not issued because they could not change the cluster.
+        self.skipped = {'patch-usage': 0, 'clear-usage': 0}
 
         # (namespace, workload_name) -> cache signature committed with the
         # last successful assignment.
@@ -120,7 +157,8 @@ class UsageManager(multiprocessing.Process):
         """
 
         try:
-            self.k8s_api = K8SAPI(timeout=self.TIME_OUT)
+            self.k8s_api = K8SAPI(timeout=self.TIME_OUT,
+                                  pool_size=self.api_concurrency + self.EXTRA_CONNECTIONS)
             self.assignment_engine = UsageAssignmentEngine()
             self.api_lock = threading.Lock()
             self.resource_cache = ResourceCache(
@@ -131,7 +169,7 @@ class UsageManager(multiprocessing.Process):
                 # Events wait in the queue until the cache can answer them.
                 self.resource_cache.start().wait_ready(self.CACHE_READY_TIMEOUT)
                 # One bounded writer for every task; tasks wait for their own writes.
-                self.usage_executor = FairExecutor(self.API_CONCURRENCY)
+                self.usage_executor = FairExecutor(self.api_concurrency)
                 try:
                     self.process_events()
                 finally:
@@ -179,9 +217,17 @@ class UsageManager(multiprocessing.Process):
         if self.resource_cache is not None:
             self.emit(kind='cache', stats=stats or self.resource_cache.stats())
 
+    def count_skipped(self, action, count):
+        if not count:
+            return
+        with self.state_lock:
+            self.skipped[action] += count
+            stats = dict(self.skipped)
+        self.emit(kind='skipped', stats=stats)
+
     def emit_concurrency(self):
         dispatcher, writer = self.dispatcher, self.usage_executor
-        stats = dict(event_workers=self.event_workers, mutation_workers=self.API_CONCURRENCY)
+        stats = dict(event_workers=self.event_workers, mutation_workers=self.api_concurrency)
         if dispatcher is not None:
             events = dispatcher.stats()
             stats.update(max_active_events=events['max_active'], buffered_events=events['buffered'],
@@ -497,7 +543,7 @@ class UsageManager(multiprocessing.Process):
             emulated_pods=emulated_pods,
         )
 
-        self.apply_assignment(workload_key, assignment)
+        self.apply_assignment(workload_key, assignment, self.pod_uids(emulated_pods_objects))
         # Commit the observed topology only after every mutation succeeded.
         with self.state_lock:
             self.last_emulated_pods[workload_key] = emulated_pods
@@ -509,15 +555,29 @@ class UsageManager(multiprocessing.Process):
     # Apply assignment
     # --------------------------------------------------
 
-    def apply_assignment(self, workload_key, assignment):
+    @staticmethod
+    def pod_uids(pods):
+        if pods is None:
+            return {}
+        return {(pod.metadata.namespace, pod.metadata.name): getattr(pod.metadata, 'uid', None)
+                for pod in pods.items}
+
+    def apply_assignment(self, workload_key, assignment, pod_uids=None):
         """
         Apply usage assignment to KWOK.
+
+        ``pod_uids`` identifies the observed incarnation of each target pod. A
+        pod is only skipped when that incarnation already holds the exact
+        usage according to this manager's own confirmed writes; annotations
+        seen in the cache may lag behind those writes and are never trusted.
         """
 
         namespace, workload_name = workload_key
+        pod_uids = pod_uids or {}
 
         desired_pods = set()
         pending = []
+        skipped = 0
 
         for pod_key, usage in assignment.items():
             pod_namespace, pod_name = pod_key
@@ -527,15 +587,27 @@ class UsageManager(multiprocessing.Process):
             memory = str(int(round(usage.get("memory"))))
 
             desired_pods.add(pod_key)
+            uid = pod_uids.get(pod_key)
+            record = (uid, workload_name, cpu, memory) if uid is not None else None
+            with self.state_lock:
+                if uid is None:
+                    self.managed_pod_uids.pop(pod_key, None)
+                else:
+                    self.managed_pod_uids[pod_key] = uid
+                if record is not None and self.written_usage.get(pod_key) == record:
+                    skipped += 1
+                    continue
             body = pod_usage_annotations.usage_patch(container=workload_name, cpu=cpu, memory=memory)
 
             self.log(
                 f"[INFO] Applying usage for {pod_namespace}/{pod_name}: "
                 f"cpu={cpu}, memory={memory}"
             )
-            pending.append((pod_key, body))
+            pending.append((pod_key, body, record))
 
-        self.run_mutations(workload_key, [(self.apply_usage, key, body) for key, body in pending])
+        self.count_skipped('patch-usage', skipped)
+        self.run_mutations(workload_key, [(self.write_usage, key, body, record)
+                                          for key, body, record in pending])
 
         self.clear_stale_usage(workload_key, desired_pods)
         with self.state_lock:
@@ -592,9 +664,34 @@ class UsageManager(multiprocessing.Process):
     # K8s API calls
     # --------------------------------------------------
 
+    @staticmethod
+    def discard_response(response):
+        """Return the connection of an undeserialized response to its pool."""
+        drain = getattr(response, 'drain_conn', None)
+        release = getattr(response, 'release_conn', None)
+        try:
+            if drain is not None:
+                drain()
+        finally:
+            if release is not None:
+                release()
+
+    def write_usage(self, pod_key, body, record):
+        """Patch one pod and remember ``record`` only once the patch was accepted.
+
+        The previous record is dropped before the write, so a rejected,
+        failed or interrupted write never leaves a record behind.
+        """
+        with self.state_lock:
+            self.written_usage.pop(pod_key, None)
+        if self.apply_usage(pod_key, body) and record is not None:
+            with self.state_lock:
+                self.written_usage[pod_key] = record
+
     def apply_usage(self, pod_key, body):
         """
-        Patch the usage annotations of one emulated pod.
+        Patch the usage annotations of one emulated pod. Return True when the
+        API server accepted the patch.
 
         A pod deleted after the cache observed it needs no usage; the cache
         reports the deletion and the workload is reconciled again.
@@ -602,16 +699,20 @@ class UsageManager(multiprocessing.Process):
 
         namespace, name = pod_key
         try:
-            self.api_call('patch-usage', self.k8s_api.patch_namespaced_pod,
+            response = self.api_call('patch-usage', self.k8s_api.patch_namespaced_pod,
                 name=name,
                 namespace=namespace,
                 body=body,
+                _preload_content=False,
             )
+            self.discard_response(response)
+            return True
         except ReplayFidelityError:
             raise
         except ApiException as e:
             if e.status != 404:
                 raise RuntimeError(f"Failed to apply usage for pod {namespace}/{name}: {e}") from e
+            return False
         except Exception as e:
             raise RuntimeError(f"Failed to apply usage for pod {namespace}/{name}: {e}") from e
 
@@ -621,12 +722,16 @@ class UsageManager(multiprocessing.Process):
         """
 
         namespace, name = pod_key
+        with self.state_lock:
+            self.written_usage.pop(pod_key, None)
         try:
-            self.api_call('clear-usage', self.k8s_api.patch_namespaced_pod,
+            response = self.api_call('clear-usage', self.k8s_api.patch_namespaced_pod,
                 name=name,
                 namespace=namespace,
                 body=pod_usage_annotations.clear_patch(),
+                _preload_content=False,
             )
+            self.discard_response(response)
             self.log(f"[INFO] Cleared usage for {namespace}/{name}")
         except ApiException as e:
             if e.status != 404:
@@ -669,6 +774,29 @@ class UsageManager(multiprocessing.Process):
     # Clean-up
     # --------------------------------------------------
 
+    def pods_to_clear(self, pod_keys):
+        """Pods that may still carry usage written by this manager.
+
+        A pod the cache no longer has, or has only as another incarnation than
+        the one usage was assigned to, has no annotation of ours left. Presence
+        is read from the raw cache, so a terminating pod is still cleared.
+        Without a cache every pod is cleared; without a known UID, any pod
+        still present under that name is.
+        """
+        cache = self.resource_cache
+        result = []
+        for key in sorted(pod_keys):
+            with self.state_lock:
+                uid = self.managed_pod_uids.pop(key, None)
+                self.written_usage.pop(key, None)
+            if cache is not None:
+                current = cache.pod_uid(key)
+                if current is None or (uid is not None and current != uid):
+                    continue
+            result.append(key)
+        self.count_skipped('clear-usage', len(pod_keys) - len(result))
+        return result
+
     def clear_stale_usage(self, workload_key, desired_pods):
         """
         Clear the usage of pods previously managed for this workload that no
@@ -679,7 +807,7 @@ class UsageManager(multiprocessing.Process):
             previous_pods = self.managed_pods_by_workload.get(workload_key, set())
         stale_pods = previous_pods - desired_pods
 
-        self.run_mutations(workload_key, [(self.clear_usage, key) for key in sorted(stale_pods)])
+        self.run_mutations(workload_key, [(self.clear_usage, key) for key in self.pods_to_clear(stale_pods)])
 
 
     def cleanup_workload(self, workload_key):
@@ -687,8 +815,8 @@ class UsageManager(multiprocessing.Process):
         Remove all related state and usage annotations for a workload.
         """
         with self.state_lock:
-            managed = sorted(self.managed_pods_by_workload.get(workload_key, set()))
-        self.run_mutations(workload_key, [(self.clear_usage, key) for key in managed])
+            managed = self.managed_pods_by_workload.get(workload_key, set())
+        self.run_mutations(workload_key, [(self.clear_usage, key) for key in self.pods_to_clear(managed)])
 
         with self.state_lock:
             self.last_usage_actions.pop(workload_key, None)

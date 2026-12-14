@@ -137,8 +137,8 @@ later topology change and before the deletions of that instant. Lateness and
 topology differences are diagnostic warnings: they do not stop the trace.
 The user evaluates fidelity from the exported curves; real API, process,
 protocol, collection and inactivity errors still fail the run.
-KWOK worker settings, client QPS/burst and the global limit
-of four concurrent usage writes remain unchanged. Setup capacity is a limit, not a promised
+KWOK worker settings and client QPS/burst remain unchanged. Concurrent usage
+writes keep a global limit that grows with the factor above 1× (see below). Setup capacity is a limit, not a promised
 speedup: preparation and total runtime need not accelerate proportionally.
 
 Creation waits up to 600 real seconds for the exact expected fake node identities
@@ -175,8 +175,11 @@ KWOK uses 15/7.5/3 real seconds and queries use 30/15/6 real seconds.
 Reconciliation runs on monotonic deadlines even while usage events arrive
 continuously. Events and reconciliations of one workload are processed in queue
 order; independent workloads run concurrently on `min(8, ceil(F))` event
-workers, sharing a global limit of four usage writes. At most 1024 usage events
-are pending at once; producers wait for acknowledgements beyond that.
+workers, sharing a global limit of four usage writes up to 1× and
+`min(32, ceil(4 × F))` above it. A write that would not change the pod (same
+UID and the exact usage last written successfully), or a clear for a pod already
+gone from the cache, is skipped and counted in `progress.usage.skipped`. At most
+1024 usage events are pending at once; producers wait for acknowledgements beyond that.
 
 The usage worker reads emulated pods and deployments from an in-memory
 list/watch cache that is ready before it accepts events. Reconciliation ticks

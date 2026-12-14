@@ -383,7 +383,21 @@ operations on one namespace/kind/name remain serial with isolated object bodies.
 Namespaces precede applications, fake nodes precede binds, and all parallel
 results are joined. Errors stop preparation. This does not change KWOK workers,
 client QPS/burst or usage distribution; usage events keep FIFO order per
-workload and the four concurrent usage writes remain a global limit.
+workload and concurrent usage writes remain a global limit.
+
+Usage writes share one pool of four writers up to 1× and `min(32, ceil(4 × F))`
+above it (8 at 2×, 20 at 5×, 32 from 8×), with a Kubernetes client connection
+pool at least that large. A faster replay issues the same writes in less real
+time, so the pool grows with the factor. Writes that cannot change the cluster
+are not issued: a usage patch whose pod, with the same UID, already holds the
+exact value this worker last wrote and the API server accepted, and a usage
+clear for a pod the cache no longer has in the incarnation usage was assigned
+to. The comparison uses only the worker's confirmed writes, never annotations
+seen in the cache, which may lag behind them; a failed, rejected or interrupted
+write drops the record and the next reconciliation writes again. Terminating
+pods are still cleared. Patch responses are discarded without deserialization.
+`progress.usage.skipped` counts the writes avoided; `progress.usage.api` counts
+only requests actually sent. The value KWOK reports for each pod is unchanged.
 
 Setup identifies fake nodes explicitly, ignoring real-node counts and rejecting
 extra fake nodes. NodeClaims resolve their destination via `status.nodeName`.
