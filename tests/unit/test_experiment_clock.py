@@ -49,11 +49,24 @@ def test_invalid_factors(factor):
         validate_speed_factor(factor)
 
 
-@pytest.mark.parametrize('mode', ['karpenter', 'hpa', 'development'])
+@pytest.mark.parametrize('mode', ['karpenter', 'development'])
 def test_legacy_modes_only_at_one(mode):
     assert validate_speed_factor(1, **{mode: True}) == 1
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='without Karpenter or development mode'):
         validate_speed_factor(2, **{mode: True})
+    with pytest.raises(ValueError, match='without Karpenter or development mode'):
+        validate_speed_factor(2, hpa=True, **{mode: True})
+
+
+@pytest.mark.parametrize('factor', [1, 2, 1.6, 6])
+def test_hpa_accepts_factors_up_to_six(factor):
+    assert validate_speed_factor(factor, hpa=True) == factor
+
+
+@pytest.mark.parametrize('factor', [7, 8, 6.25])
+def test_hpa_rejects_factors_above_six(factor):
+    with pytest.raises(ValueError, match=r'speed-factor with HPA must be <= 6 \(metrics-server resolution must stay >= 10s\)'):
+        validate_speed_factor(factor, hpa=True)
 
 
 def test_interval_boundary():

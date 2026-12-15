@@ -30,17 +30,29 @@ def test_python_cli_rejects_invalid_values_before_actions(monkeypatch, value):
     assert error.value.code == 2
 
 
-@pytest.mark.parametrize('position,value', [(2, 'karpenter-on'), (6, 'hpa-on')])
-def test_python_cli_rejects_accelerated_autoscaling(monkeypatch, position, value):
+@pytest.mark.parametrize('position,value,factor', [(2, 'karpenter-on', '2'), (6, 'hpa-on', '7'), (6, 'hpa-on', '8')])
+def test_python_cli_rejects_accelerated_autoscaling(monkeypatch, position, value, factor):
     args = list(BASE_ARGS)
     args[position] = value
     actions = [Mock(side_effect=AssertionError('side effect')) for _ in range(3)]
     for name, action in zip(('apply_nodepool', 'run_tracer', 'run_manager'), actions):
         monkeypatch.setattr(entrypoint.Main, name, action)
     with pytest.raises(SystemExit) as error:
-        entrypoint.main(args + ['--speed-factor=2'])
+        entrypoint.main(args + [f'--speed-factor={factor}'])
     assert error.value.code == 2
     assert not any(action.called for action in actions)
+
+
+@pytest.mark.parametrize('factor', ['2', '6'])
+def test_python_cli_accepts_accelerated_hpa(monkeypatch, factor):
+    args = list(BASE_ARGS)
+    args[6] = 'hpa-on'
+    monkeypatch.setattr(entrypoint.Main, 'run_tracer', Mock())
+    manager_class = Mock()
+    monkeypatch.setattr(entrypoint, 'Manager', manager_class)
+    entrypoint.main(args + [f'--speed-factor={factor}'])
+    assert manager_class.call_args.kwargs['speed_factor'] == float(factor)
+    assert manager_class.call_args.kwargs['hpa'] is True
 
 
 @pytest.mark.parametrize('factor', [None, '1', '2', '5', '1.5'])
@@ -60,7 +72,7 @@ def test_python_constructors_validate_before_cluster_access(constructor, monkeyp
     if constructor is entrypoint.Main:
         kwargs.update(trace_path='trace', nodepool_path='np', tracer_skip=True,
                       infrastructure='dynamic', workload='dynamic')
-    with pytest.raises(ValueError, match='without HPA or Karpenter'):
+    with pytest.raises(ValueError, match='without Karpenter or development mode'):
         constructor(**kwargs)
 
 
@@ -96,10 +108,11 @@ else:
         stream.write(json.dumps(args) + '\\n')
 ''')
     shim.chmod(0o755)
-    for path, label in [(bindir / 'kubectl', 'kubectl'),
-                        (tmp_path / 'kwok-karpenter-install/setup.sh', 'setup')]:
-        path.write_text(f'#!/bin/bash\nprintf "%s\\n" "{label}" >> "$CALLS"\n')
-        path.chmod(0o755)
+    (bindir / 'kubectl').write_text('#!/bin/bash\nprintf "%s\\n" kubectl >> "$CALLS"\n')
+    (bindir / 'kubectl').chmod(0o755)
+    setup = tmp_path / 'kwok-karpenter-install/setup.sh'
+    setup.write_text('#!/bin/bash\nprintf "%s\\n" "setup KLUE_HPA=$KLUE_HPA" >> "$CALLS"\n')
+    setup.chmod(0o755)
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], CALLS=str(calls))
     def run(args):
         result = subprocess.run(['bash', 'execute-emulation.sh', *args], cwd=tmp_path,
@@ -112,7 +125,7 @@ else:
     ['--speed-factor', 'nan'], ['--speed-factor', 'inf'], ['--speed-factor', '-inf'],
     ['--speed-factor', '-2'], ['--speed-factor', '.5'], ['--speed-factor', '5001'],
     ['--speed-factor', 'oops'], ['--speed-factor', '7'], ['--speed-factor'], ['--speed-factor', '--use-hpa'],
-    ['--speed-factor', '2', '--use-hpa'],
+    ['--speed-factor', '7', '--use-hpa'], ['--speed-factor', '8', '--use-hpa'],
     ['--speed-factor', '5', '--use-karpenter', '--nodepool-path', 'np'],
     ['--speed-factor', '2', '--dev'],
 ])
@@ -127,15 +140,24 @@ def test_shell_passes_valid_speed_factor(shell_environment, factor):
     result, calls = shell_environment(['--sim', '--data-path', 'trace'] +
                                      ([] if factor is None else ['--speed-factor', factor]))
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls[0] == 'setup'
+    assert calls[0] == 'setup KLUE_HPA=hpa-off'
     assert f'--speed-factor={factor or "1"}' in json.loads(calls[1])
+
+
+@pytest.mark.parametrize('factor', ['1', '2', '6'])
+def test_shell_accepts_accelerated_hpa_and_exports_mode(shell_environment, factor):
+    result, calls = shell_environment(['--sim', '--data-path', 'trace', '--use-hpa', '--speed-factor', factor])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls[0] == 'setup KLUE_HPA=hpa-on'
+    arguments = json.loads(calls[1])
+    assert 'hpa-on' in arguments and f'--speed-factor={factor}' in arguments
 
 
 @pytest.mark.parametrize('extra', [['--use-hpa'], ['--use-karpenter', '--nodepool-path', 'np'], ['--dev']])
 def test_shell_preserves_legacy_modes_at_one(shell_environment, extra):
     result, calls = shell_environment(['--sim', '--data-path', 'trace', *extra])
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls[0] == 'setup'
+    assert calls[0].startswith('setup ')
 
 
 def test_shell_passes_valid_worker_path_with_spaces(shell_environment, tmp_path):
@@ -144,7 +166,7 @@ def test_shell_passes_valid_worker_path_with_spaces(shell_environment, tmp_path)
     result, calls = shell_environment(['--sim', '--data-path', 'trace', '--speed-factor', '2',
                                       '--kwok-workers-config', str(path)])
     assert result.returncode == 0, result.stdout + result.stderr
-    assert calls[0] == 'setup'
+    assert calls[0] == 'setup KLUE_HPA=hpa-off'
     arguments = json.loads(calls[1])
     assert arguments[arguments.index('--kwok-workers-config') + 1] == str(path)
     assert '--speed-factor=2' in arguments
@@ -158,3 +180,30 @@ def test_python_passes_valid_worker_overrides_to_manager(tmp_path, monkeypatch):
     monkeypatch.setattr(entrypoint, 'Manager', manager)
     entrypoint.main(BASE_ARGS + ['--kwok-workers-config', str(path)])
     assert manager.call_args.kwargs['kwok_workers_config'] == str(path)
+
+
+@pytest.mark.parametrize('hpa,factor,expected', [('hpa-on', '7', 'HPA must be <= 6'),
+                                                 ('hpa-off', '7', 'not representable')])
+def test_real_setup_rejects_factor_before_any_tool(tmp_path, hpa, factor, expected):
+    # Real setup.sh in an isolated copy; only refusal is exercised because
+    # acceptance would continue to go install.
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'kwok-karpenter-install').mkdir()
+    shutil.copyfile(ROOT / 'src/experiment_clock.py', tmp_path / 'src/experiment_clock.py')
+    setup = tmp_path / 'kwok-karpenter-install/setup.sh'
+    shutil.copyfile(ROOT / 'kwok-karpenter-install/setup.sh', setup)
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    calls = tmp_path / 'calls'
+    for name in ('go', 'kubectl', 'minikube'):
+        (bindir / name).write_text(f'#!/bin/bash\nprintf "%s\\n" {name} >> "$CALLS"\n')
+        (bindir / name).chmod(0o755)
+    env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'], CALLS=str(calls),
+               KLUE_HPA=hpa, KLUE_SPEED_FACTOR=factor)
+    env.pop('KLUE_SETUP_MEASUREMENTS', None)
+    env.pop('KLUE_KWOK_WORKERS_CONFIG', None)
+    result = subprocess.run(['bash', str(setup), 'karpenter-off'], cwd=tmp_path / 'kwok-karpenter-install',
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert expected in result.stderr
+    assert not calls.exists()

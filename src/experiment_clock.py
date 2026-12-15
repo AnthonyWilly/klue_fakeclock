@@ -13,6 +13,8 @@ import time
 # Keep the shortest logical interval representable at millisecond resolution.
 MIN_INTERVAL_SECONDS = 0.001
 LOGICAL_INTERVALS = (5, 15, 30)
+# The HPA reads metrics-server, whose resolution (60 s / F) must stay >= 10 s.
+MAX_HPA_SPEED_FACTOR = 6
 
 
 def validate_speed_factor(value, karpenter=False, hpa=False, development=False):
@@ -22,6 +24,11 @@ def validate_speed_factor(value, karpenter=False, hpa=False, development=False):
         raise ValueError("speed-factor must be a finite number >= 1") from error
     if not math.isfinite(factor) or factor < 1:
         raise ValueError("speed-factor must be a finite number >= 1")
+    # Mode limits first: they explain the rejection better than the interval rules.
+    if factor > 1 and (karpenter or development):
+        raise ValueError("speed-factor > 1 requires emulation without Karpenter or development mode")
+    if hpa and factor > MAX_HPA_SPEED_FACTOR:
+        raise ValueError("speed-factor with HPA must be <= 6 (metrics-server resolution must stay >= 10s)")
     if any(interval / factor < MIN_INTERVAL_SECONDS for interval in LOGICAL_INTERVALS):
         raise ValueError("speed-factor produces experiment intervals below 1 ms")
     # Prometheus scrape durations have millisecond precision. Do not silently
@@ -30,8 +37,6 @@ def validate_speed_factor(value, karpenter=False, hpa=False, development=False):
         milliseconds = interval * 1000 / factor
         if not math.isclose(milliseconds, round(milliseconds), rel_tol=0, abs_tol=1e-7):
             raise ValueError("speed-factor produces sampling intervals not representable in milliseconds")
-    if factor > 1 and (karpenter or hpa or development):
-        raise ValueError("speed-factor > 1 requires emulation without HPA or Karpenter")
     return factor
 
 

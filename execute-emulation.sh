@@ -20,7 +20,7 @@ usage() {
     echo "  --static-workload     Usar workload estático na emulação"
     echo "  --output-dir PATH     Diretório exclusivo para CSVs, log e run.json"
     echo "  --kwok-workers-config PATH Overrides opcionais de paralelismo KWOK"
-    echo "  --speed-factor F      Fator finito >= 1 (padrão 1; aceleração sem HPA/Karpenter)"
+    echo "  --speed-factor F      Fator finito >= 1 (padrão 1; com HPA, F <= 6; sem Karpenter/--dev)"
     echo "  -h, --help            Exibir esta mensagem de ajuda"
     exit 1
 }
@@ -212,6 +212,7 @@ if [[ -n $KWOK_WORKERS_CONFIG ]]; then
 fi
 export KLUE_SETUP_MEASUREMENTS="$OUTPUT_DIR/setup-measurements.jsonl"
 export KLUE_SPEED_FACTOR="$SPEED_FACTOR"
+export KLUE_HPA="$HPA"
 export KLUE_KWOK_WORKERS_CONFIG="$KWOK_WORKERS_CONFIG"
 
 python3 "$REPORT_HELPER" stage --output-dir "$OUTPUT_DIR" --stage setup --workers-config "$KWOK_WORKERS_CONFIG" || exit $?

@@ -341,3 +341,21 @@ def test_usage_delivery_failure_is_not_counted_as_success():
     assert stats['failed_actions'] == 1
     assert stats['completed_actions'] == 0
     assert stats['actions'][0]['error'] == 'queue failed'
+
+
+def test_accelerated_hpa_objects_are_applied_unchanged_without_behavior():
+    from util.k8s_objects.hpa_generator import HPAGenerator
+    hpa = HPAGenerator().hpa_row_to_yaml(dict(
+        horizontalpodautoscaler='app', namespace='ns', min_replicas=2, max_replicas=10,
+        cpu='70', cpu_type='utilization', memory=None, memory_type=None))
+    expected = copy.deepcopy(hpa)
+    workload = manager(WorkloadManager, [], factor=2)
+    workload.hpa = True
+    workload.BEFORE_EMULATION_KINDS = {'horizontalpodautoscaler'}
+    workload.data['setup'] = {'applied_objects': {'ns': [deployment(), hpa]}}
+    workload.before_emulation()
+    workload.k8s_object_applier.apply_object.assert_called_once()
+    applied = workload.k8s_object_applier.apply_object.call_args.args[0]
+    assert applied == expected
+    assert 'behavior' not in applied['spec']
+    workload.create_namespace_if_not_exists.assert_called_once_with('ns')
