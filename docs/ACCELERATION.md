@@ -2,8 +2,9 @@
 
 `--speed-factor F` defaults to 1. It scales deadlines and logical sampling
 intervals, with one common origin after preparation. Infrastructure and workload
-may be static or dynamic. Acceleration with HPA or Karpenter is rejected before
-cluster setup; those modes remain available at 1×. Late events continue in order
+may be static or dynamic. Acceleration with Karpenter or development mode is
+rejected before cluster setup; those modes remain available at 1×. HPA accepts
+1 < F ≤ 6 on minikube (see "HPA acceleration"). Late events continue in order
 with the requested factor and produce lag diagnostics. Preparation, readiness,
 HTTP and cleanup timeouts use real seconds. Total execution time is not expected
 to improve proportionally to F.
@@ -75,8 +76,65 @@ maxima, and the oldest pending event with its age past its deadline (or since
 submission for setup events). Maxima of that age are sampled whenever the
 coordinator reads worker status. Only aggregates and one worst example are
 recorded; individual acknowledgements are not exported. With HPA or Karpenter
-(1× only) these remain measurements: lateness is reported but does not by itself
+these remain measurements: lateness is reported but does not by itself
 fail the run. Without autoscalers, the limit below applies.
+
+## HPA acceleration
+
+`--use-hpa --speed-factor F` (1 < F ≤ 6) applies the same HPA objects as at 1×,
+without `spec.behavior`, so the controller keeps its legacy algorithm. That
+algorithm has two time inputs, the sync period (scale-up is limited to
+max(2× current, 4) per sync) and the downscale stabilization window; both come
+from kube-controller-manager flags. Writing an explicit `behavior` instead would
+change the algorithm and round its periods. Setup (`configure_hpa_timing`,
+after KWOK and the metrics-server addon) therefore sets:
+
+| Flag | Value |
+| --- | --- |
+| `--horizontal-pod-autoscaler-sync-period` | 15 s / F |
+| `--horizontal-pod-autoscaler-downscale-stabilization` | 300 s / F |
+| `--horizontal-pod-autoscaler-cpu-initialization-period` | 300 s / F |
+| `--horizontal-pod-autoscaler-initial-readiness-delay` | 30 s / F |
+| `--concurrent-horizontal-pod-autoscaler-syncs` | ⌈5F⌉ |
+| `--kube-api-qps` | 20F |
+| `--kube-api-burst` | ⌈30F⌉ |
+| metrics-server `--metric-resolution` | 60 s / F |
+
+Durations are written in whole milliseconds (for example `7500ms`); they are
+exact because the factor validation already requires 15000 / F to be whole.
+QPS, burst and concurrent syncs keep the logical-time API throughput of the
+reference for the same number of HPAs; the deployment and replicaset
+controllers of the same process get the same higher limit. The tolerance (0.1)
+does not depend on time and is unchanged. F ≤ 6 keeps the metrics-server
+resolution at or above its 10-second minimum. KWOK reports CPU as a cumulative
+counter integrated in real time, so usage rates need no conversion. At F = 1 the
+desired state is the binary defaults and the addon resolution (`60s`).
+
+The controller flags live in the static pod manifest of the minikube node, so
+this mode requires minikube. When the manifest must change, setup stages the
+new file in the node's `/tmp`, installs it over the manifest and waits up to
+180 real seconds until the pod runs the new flags, is Ready, and its
+container started after the switch. When the manifest enables leader election
+(minikube disables it), setup also waits for a new holder to renew the
+`kube-controller-manager` Lease, since Ready alone does not prove leadership. The restart takes
+tens of seconds, during which the deployment, replicaset and HPA controllers
+are stopped; it happens in setup, before any trace pod. A cluster recreated
+for every run (as `run-chain.sh` does) pays it on every accelerated HPA run.
+The metrics-server deployment is patched with its complete argument list and
+setup waits for the rollout.
+
+The replay coordinator stays disabled with HPA, as at 1×: workload and
+infrastructure producers run independently and their lag is recorded.
+
+`configuration.hpa_timing` holds the desired values. Every run of the fork, with
+or without HPA, records the flags read from the controller pod and the
+metrics-server resolution in `observability.hpa_timing`. With HPA a difference,
+a missing pod or deployment, or an incomplete metrics-server rollout fails the
+run before the replay ("run setup first"). Without HPA a value other than the
+default only produces a warning: a reused cluster keeps the scaled values of a
+previous accelerated HPA run, and setup does not reset them in that mode. Any
+run on such a cluster, including the original Klue with `--use-cluster`,
+inherits them; recreate the cluster between runs.
 
 ## Coordinated replay and the usage completion limit
 
@@ -94,7 +152,7 @@ within each category and are all counted, including empty and not applicable
 ones; static producers still wait through the trace duration. Independent
 workloads still run in parallel in the usage worker. With HPA or Karpenter,
 autoscalers change topology outside the trace, so the two producers keep
-running independently at 1×.
+running independently, at any factor.
 
 Each coordinated usage event carries the expected topology from the API
 response of the last confirmed mutation, including setup (deployment UID,

@@ -116,9 +116,10 @@ application capacity to `min(8, ceil(F))` independent workers, with serial order
 for repeated operations on the same namespace/kind/name. The default is
 `1`; finite fractional factors are supported when both scrape intervals can be
 represented in whole milliseconds. For example, `1.5` and `8` are supported,
-whereas `7` is rejected before setup. Acceleration requires emulation
-without HPA or Karpenter. Development mode and autoscaling modes accept only
-`1`. Factors must be between `1` and `5000` so the shortest logical interval
+whereas `7` is rejected before setup. Karpenter and development mode accept
+only `1`. With `--use-hpa` the factor must also be at most `6` (see "HPA
+acceleration" in [docs/ACCELERATION.md](docs/ACCELERATION.md)); this mode
+requires minikube. Factors must be between `1` and `5000` so the shortest logical interval
 (5 seconds) remains at least 1 millisecond in real time.
 
 ```bash

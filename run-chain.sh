@@ -5,11 +5,14 @@
 # Uso:
 #   ./run-chain.sh <trace> <run> [<run> ...]
 #     <trace>  caminho do trace (relativo à pasta atual ou absoluto)
-#     <run>    orig        -> Klue original em 1x
-#              fork:<F>    -> fork com --speed-factor F
+#     <run>    orig         -> Klue original em 1x
+#              orig-hpa     -> Klue original em 1x com --use-hpa
+#              fork:<F>     -> fork com --speed-factor F
+#              fork-hpa:<F> -> fork com --use-hpa --speed-factor F (1 <= F <= 6)
 #
 # Exemplo (rodar dentro do tmux):
 #   ./run-chain.sh data/prod-dj-iostore-eks-use1c-m4t_17junho_1hora/ orig fork:2 fork:5
+#   ./run-chain.sh data/prod-dj-iostore-eks-use1c-m4t_17junho_1hora/ orig-hpa fork-hpa:1 fork-hpa:2
 #
 # Saída: ~/run-logs/<trace>_<data>/
 #   <n>-<run>-cluster.log   criação do cluster
@@ -20,7 +23,7 @@ FORK_DIR=${FORK_DIR:-$(cd "$(dirname "$0")" && pwd)}
 ORIG_DIR=${ORIG_DIR:-$(dirname "$FORK_DIR")/klue}
 
 if [[ $# -lt 2 ]]; then
-    sed -n '2,19p' "$0"
+    sed -n '2,20p' "$0"
     exit 1
 fi
 
@@ -57,9 +60,11 @@ n=0
 for spec in "$@"; do
     n=$((n + 1))
     case $spec in
-        orig)   repo=$ORIG_DIR; args=() ;;
-        fork:*) repo=$FORK_DIR; args=(--speed-factor "${spec#fork:}") ;;
-        *)      echo "Run inválido: $spec (use orig ou fork:<F>)"; exit 1 ;;
+        orig)       repo=$ORIG_DIR; args=() ;;
+        orig-hpa)   repo=$ORIG_DIR; args=(--use-hpa) ;;
+        fork:*)     repo=$FORK_DIR; args=(--speed-factor "${spec#fork:}") ;;
+        fork-hpa:*) repo=$FORK_DIR; args=(--use-hpa --speed-factor "${spec#fork-hpa:}") ;;
+        *)          echo "Run inválido: $spec (use orig, orig-hpa, fork:<F> ou fork-hpa:<F>)"; exit 1 ;;
     esac
     name="$n-${spec/:/-}"
     echo
