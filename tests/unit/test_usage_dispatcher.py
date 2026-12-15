@@ -13,6 +13,7 @@ import pytest
 
 from test_run_lifecycle import usage_ack, usage_parent
 from test_usage_resource_cache import caches, deployment, pod
+from util.k8s_objects.cluster_resource_usage_generator import ClusterResourceUsageGenerator
 from workload.usage.event_dispatcher import EventDispatcher, FairExecutor
 from workload.usage.usage_assignment import UsageAssignmentEngine
 from workload.usage.usage_manager import UsageManager
@@ -176,13 +177,14 @@ def replay_assignments(caches, workers):
                           status_queue=queue.Queue(), event_workers=workers)
     worker.resource_cache = cache
     worker.assignment_engine = UsageAssignmentEngine()
+    worker.cru_generator = ClusterResourceUsageGenerator()
     worker.usage_executor = FairExecutor(UsageManager.API_CONCURRENCY)
     writes, lock = defaultdict(list), threading.Lock()
-    def apply(key, body):
+    def apply(name, body):
         with lock:
-            writes[key].append(body['metadata']['annotations'])
-    worker.apply_usage = apply
-    worker.clear_usage = Mock()
+            writes[name].append(body['spec'])
+    worker.apply_cru = apply
+    worker.delete_cru = Mock()
     events, event_id = [], 0
     for round_ in range(4):
         for w in range(6):
@@ -204,30 +206,31 @@ def test_assignments_are_identical_across_serial_and_concurrent_runs(caches):
         assert replay_assignments(caches, workers=4) == serial
 
 
-def test_all_usage_mutations_share_a_global_limit_of_four():
+def test_all_cru_mutations_share_a_global_limit_of_four():
     worker, statuses = worker_with_dispatcher(workers=3)
+    worker.cru_generator = ClusterResourceUsageGenerator()
     worker.usage_executor = FairExecutor(UsageManager.API_CONCURRENCY)
     lock = threading.Lock()
     state = dict(running=0, max=0)
     in_flight = defaultdict(int)
     reached = threading.Barrier(4, timeout=WAIT)
-    def mutation(workload, key):
+    def mutation(workload, name):
         with lock:
             state['running'] += 1
             state['max'] = max(state['max'], state['running'])
             in_flight[workload] += 1
         try:
-            if key in {('ns', f'big-p{i}') for i in range(4)}:
+            if name in {f'usage-ns-big-p{i}' for i in range(4)}:
                 reached.wait()  # the first four writes must overlap
         finally:
             with lock:
                 state['running'] -= 1
                 in_flight[workload] -= 1
-    worker.apply_usage = lambda key, body: mutation(key[1].split('-')[0], key)
-    worker.clear_usage = lambda key: mutation(key[1].split('-')[0], key)
-    worker.managed_pods_by_workload[('ns', 'gone')] = {('ns', f'gone-{i}') for i in range(20)}
+    worker.apply_cru = lambda name, body: mutation(name.split('-')[2], name)
+    worker.delete_cru = lambda name: mutation(name.split('-')[2], name)
+    worker.managed_crus_by_workload[('ns', 'gone')] = {f'usage-ns-gone-{i}' for i in range(20)}
     worker.assignment_engine = Mock()
-    worker.managed_pods_by_workload[('ns', 'small')] = {('ns', 'small-old')}
+    worker.managed_crus_by_workload[('ns', 'small')] = {'usage-ns-small-old'}
 
     acks = []
     class Statuses(queue.Queue):
@@ -257,8 +260,8 @@ def test_all_usage_mutations_share_a_global_limit_of_four():
     assert state['max'] == 4 and state['running'] == 0
     assert worker.usage_executor.stats()['max_running'] == 4
     assert sorted(a['event_id'] for a in acks) == [1, 2, 3]
-    assert worker.managed_pods_by_workload[('ns', 'small')] == {('ns', 'small-p0'), ('ns', 'small-p1')}
-    assert ('ns', 'gone') not in worker.managed_pods_by_workload
+    assert worker.managed_crus_by_workload[('ns', 'small')] == {'usage-ns-small-p0', 'usage-ns-small-p1'}
+    assert ('ns', 'gone') not in worker.managed_crus_by_workload
 
 
 def test_failed_write_of_one_workload_does_not_affect_another(caches):
@@ -268,11 +271,12 @@ def test_failed_write_of_one_workload_does_not_affect_another(caches):
     worker.resource_cache = cache
     worker.k8s_api = Mock()
     worker.assignment_engine = UsageAssignmentEngine()
+    worker.cru_generator = ClusterResourceUsageGenerator()
     worker.usage_executor = FairExecutor(UsageManager.API_CONCURRENCY)
-    def apply(key, body):
-        if 'bad' in key[1]:
+    def apply(name, body):
+        if 'bad' in name:
             raise RuntimeError('denied')
-    worker.apply_usage = apply
+    worker.apply_cru = apply
     worker.submit_event(event('bad', 1), lambda: 0)
     worker.submit_event(event('ok', 2), lambda: 0)
     assert worker.dispatcher.wait_idle(WAIT) and worker.dispatcher.close(WAIT)

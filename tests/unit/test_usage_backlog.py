@@ -146,22 +146,24 @@ def test_drain_and_stop_surround_the_observable_tail(lifecycle):
 
 def test_pod_writes_are_parallel_but_each_event_has_a_completion_barrier():
     import threading
+    from util.k8s_objects.cluster_resource_usage_generator import ClusterResourceUsageGenerator
     worker = UsageManager(queue.Queue())
+    worker.cru_generator = ClusterResourceUsageGenerator()
     barrier = threading.Barrier(4)
     finished = []
-    def apply(key, body):
+    def apply(name, body):
         barrier.wait(timeout=5)
-        finished.append(key)
-        if key == ('ns', 'p0'):
+        finished.append(name)
+        if name.endswith('p0'):
             raise RuntimeError('one pod failed')
-    worker.apply_usage = apply
-    worker.clear_stale_usage = Mock()
+    worker.apply_cru = apply
+    worker.delete_stale_crus = Mock()
     assignment = {('ns', f'p{i}'): dict(cpu=1, memory=100) for i in range(4)}
     worker.usage_executor = FairExecutor(4)
     with pytest.raises(RuntimeError, match='one pod failed'):
         worker.apply_assignment(('ns', 'app'), assignment)
     assert len(finished) == 4
-    worker.clear_stale_usage.assert_not_called()
+    worker.delete_stale_crus.assert_not_called()
     assert worker.usage_executor.shutdown(5)
 
 
@@ -246,7 +248,7 @@ def test_reconciliation_outcomes_distinguish_applied_empty_and_absent_target(cac
     worker.assignment_engine.resolve.return_value = {}
     worker.apply_assignment = Mock()
     assert worker.handle_set_usage_event(event) == EMPTY
-    worker.apply_assignment.assert_called_once_with(('ns', 'app'), {}, {})
+    worker.apply_assignment.assert_called_once_with(('ns', 'app'), {})
 
     worker = worker_with_pods(caches, [], deployment_exists=False)
     worker.apply_assignment = Mock()
@@ -257,14 +259,16 @@ def test_reconciliation_outcomes_distinguish_applied_empty_and_absent_target(cac
 
 
 def test_partial_pod_failure_is_a_failed_terminal_outcome(caches):
+    from util.k8s_objects.cluster_resource_usage_generator import ClusterResourceUsageGenerator
     from workload.usage.usage_tracking import UsageTracker
     worker = worker_with_pods(caches, [cached_pod('p0', 'app'), cached_pod('p1', 'app')])
+    worker.cru_generator = ClusterResourceUsageGenerator()
     worker.assignment_engine.resolve.return_value = {
         ('ns', 'p0'): dict(cpu=.1, memory=10), ('ns', 'p1'): dict(cpu=.1, memory=10)}
-    def apply(key, body):
-        if key == ('ns', 'p1'):
+    def apply(name, body):
+        if name.endswith('p1'):
             raise RuntimeError('p1 denied')
-    worker.apply_usage = apply
+    worker.apply_cru = apply
     worker.status_queue = queue.Queue()
     tracker = UsageTracker(lambda: 0)
     event = replay_event(1, 2)
@@ -353,7 +357,7 @@ def test_coordinated_event_scaled_to_zero_is_empty_without_reading_the_deploymen
     from workload.usage.usage_tracking import EMPTY
     cache = caches(deployments=[deployment('idle')])
     worker = usage_worker(cache)
-    worker.apply_assignment.side_effect = lambda key, assignment, pod_uids: None
+    worker.apply_assignment.side_effect = lambda key, assignment: None
     outcome = worker.handle_set_usage_event(coordinated_event('idle', dict(uid='d:ns/idle', replicas=0)))
     assert outcome == EMPTY
     worker.k8s_api.read_namespaced_deployment.assert_not_called()

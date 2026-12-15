@@ -240,57 +240,6 @@ class Manager:
                 component='collector', stage='collection',
                 series=gaps['series'], worst=gaps['worst'][:3])
 
-    def record_stale_points(self, final):
-        """Expose grid points omitted for lack of a valid scrape; Prometheus cannot backfill them."""
-        stale = self.collector.stale_summary(self.clock.origin_unix, self.speed_factor)
-        if not isinstance(stale, dict):
-            return
-        self.collection_diagnostics['stale_points'] = stale
-        if final and (stale['missing_points'] or stale['missing_instants']):
-            # The data is understated at these instants even though collection completed.
-            self.report.issue(
-                f"{stale['missing_points']} series points at {stale['instants']} grid instants had no "
-                f"valid scrape and were omitted; {stale['missing_instants']} instants lack a required metric",
-                component='collector', stage='collection', series=stale['series'],
-                by_metric=stale['by_metric'], missing_instants_by_metric=stale['missing_instants_by_metric'],
-                worst=stale['worst'][:3])
-
-    def record_usage_series(self, series, workload_lag, final):
-        """Expose how usage series relate to the topology they are shown on.
-
-        With series, KWOK switches each pod to the usage of step T at the
-        scheduled time of T, whatever the replay delay. Usage of later steps
-        is then shown on the topology of earlier steps when the workload
-        replay is late by more than one step (STEP / F real seconds).
-        ``lag.usage`` keeps measuring event processing: a covered event needs
-        no write and shows a low lag even while KWOK already reports it.
-        """
-        if not series:
-            return
-        if final and not series.get('enabled') and self.speed_factor > 1:
-            self.report.issue(f"usage series disabled, usage stays static: {series.get('reason')}",
-                              warning=True, component='usage', stage='replay')
-        if final and series.get('early_writes'):
-            self.report.issue(
-                f"{series['early_writes']} usage series were accepted before their first step; KWOK "
-                f"reported the last trace step for those pods until that step began",
-                warning=True, component='usage', stage='replay')
-        if not series.get('enabled'):
-            return
-        step, factor = series['step'], self.speed_factor
-        max_real = workload_lag.get('max_lag_real', 0)
-        mean_real = workload_lag.get('mean_lag_real', 0)
-        limit_real = step / factor
-        skew = dict(max_real=max_real, mean_real=mean_real, max_steps=max_real * factor / step,
-                    mean_steps=mean_real * factor / step, limit_real=limit_real,
-                    exceeded=max_real > limit_real)
-        self.report.update(usage_topology_skew=skew)
-        if final and skew['exceeded']:
-            self.report.issue(
-                f"workload topology was applied up to {max_real:.1f} s late, more than one step "
-                f"({limit_real:.1f} s); usage of later steps was shown on the topology of earlier steps",
-                warning=True, component='usage', stage='replay', usage_topology_skew=skew)
-
     def snapshot(self, final=True):
         progress, lag = {}, {}
         for name, manager in (('infrastructure', self.infrastructure_manager),
@@ -352,9 +301,7 @@ class Manager:
         if self.clock.origin_monotonic is not None and not final:
             self.report.timing(progress_logical=max(
                 progress[name]['final_timestamp'] or 0 for name in ('infrastructure', 'workload')))
-        self.record_usage_series(progress['usage'].get('series'), lag['workload'], final)
         self.record_sample_gaps(final)
-        self.record_stale_points(final)
         self.report.update(progress=progress, lag=lag, collection=self.collection_diagnostics,
                            observability=self.observability)
         for error in self.collection_diagnostics['errors'] if final else ():
@@ -496,9 +443,6 @@ class Manager:
             interrupted = isinstance(error, (KeyboardInterrupt, SystemExit))
             report.issue(error, component='coordinator', **getattr(error, 'details', {}))
         finally:
-            # First, so that an exit from anywhere below never joins a queue
-            # feeder blocked on a usage process that died.
-            self.workload_manager.release_usage_queues()
             self.clock.cancel.set()
             for thread in threads:
                 thread.join(timeout=1)

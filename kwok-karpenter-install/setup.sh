@@ -49,7 +49,7 @@ KARPENTER="$1"
 
 setup_phase install_monitoring
 
-# Setup Prometheus
+# Setup Prometheus and Grafana
 
 kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
 
@@ -73,11 +73,6 @@ kubectl -n monitoring patch deployment kube-state-metrics --type=strategic \
 # Prometheus scrapes compete for CPU during accelerated instants.
 kubectl -n monitoring patch prometheus k8s --type=merge \
     --patch-file "$SCRIPT_DIR/configuration-files/prometheus-resources.yaml" || exit $?
-# Collection uses neither alerts nor dashboards; free their CPU for replay.
-# The manifests above restore the release replicas, so scale down after them.
-kubectl -n monitoring patch alertmanager main --type=merge \
-    --patch-file "$SCRIPT_DIR/configuration-files/alertmanager-replicas.yaml" || exit $?
-kubectl -n monitoring scale deployment grafana --replicas=0 || exit $?
 # Main metrics endpoint only; preserve the installed monitor's other fields.
 KSM_OVERLAY=$(mktemp) || exit $?
 if ! kubectl -n monitoring get servicemonitor kube-state-metrics -o json > "$KSM_OVERLAY"; then
@@ -118,6 +113,40 @@ kubectl -n monitoring wait --for=create pod/prometheus-k8s-0 --timeout=300s
 kubectl -n monitoring wait --for=condition=Ready pod/prometheus-k8s-0 --timeout=300s
 
 echo "Prometheus is ready."
+
+# -----------------------------
+# Grafana configuration
+# -----------------------------
+
+setup_phase configure_grafana
+echo "▶ Detecting Minikube IP"
+MINIKUBE_IP=$(minikube ip)
+
+if [ -z "$MINIKUBE_IP" ]; then
+  echo "❌ Failed to get Minikube IP"
+  exit 1
+fi
+
+export MINIKUBE_IP
+echo "▶ Minikube IP: $MINIKUBE_IP"
+
+echo "▶ Applying Grafana ConfigMap"
+envsubst < configuration-files/grafana/grafana-configmap.yml | kubectl apply -f -
+
+echo "▶ Applying Grafana NodePort Service"
+kubectl apply -f configuration-files/grafana/grafana-service-nodeport.yml
+
+echo "▶ Restarting Grafana"
+kubectl -n monitoring rollout restart deployment grafana
+
+kubectl -n monitoring wait \
+  --for=condition=available \
+  deployment/grafana \
+  --timeout=180s
+
+echo ""
+echo "✅ Grafana is ready!"
+echo "👉 Open: http://${MINIKUBE_IP}:32000"
 
 # -----------------------------
 # VPA configuration

@@ -182,22 +182,11 @@ def test_operational_requires_same_pods_destination_and_ready(state, tmp_path, f
         assert fake_time[0] == (3 if state in {'pending', 'not-ready', 'missing'} else 0)
 
 
-def test_operational_mapping_only_names_created_pods(tmp_path):
+def test_operational_mapping_has_exact_coverage(tmp_path):
     result = workload()
     result.created_pods = {('ns', 'p'): 'uid'}
     with pytest.raises(RuntimeError, match='placement differs'):
-        result.wait_pods_operational(mapping(tmp_path, [('ns', 'p', 'node'), ('ns', 'ghost', 'node')]))
-
-
-def test_operational_leaves_surplus_created_pods_unplaced(tmp_path, fake_time):
-    # Partial initial placement: the owner got 3 pods at setup but only one
-    # allocation slot. The surplus pods stay Pending without a destination.
-    placed = pod(node='node', ready=True)
-    surplus = [pod(f's{i}', uid=f'uid-s{i}') for i in range(2)]
-    result = workload([placed, *surplus])
-    result.created_pods = {('ns', 'p'): 'uid', ('ns', 's0'): 'uid-s0', ('ns', 's1'): 'uid-s1'}
-    result.wait_pods_operational(mapping(tmp_path))
-    assert fake_time[0] == 0
+        result.wait_pods_operational(mapping(tmp_path, []))
 
 
 def fake_node(name, fake=True):

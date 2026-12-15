@@ -137,8 +137,8 @@ later topology change and before the deletions of that instant. Lateness and
 topology differences are diagnostic warnings: they do not stop the trace.
 The user evaluates fidelity from the exported curves; real API, process,
 protocol, collection and inactivity errors still fail the run.
-KWOK worker settings and client QPS/burst remain unchanged. Concurrent usage
-writes keep a global limit that grows with the factor above 1× (see below). Setup capacity is a limit, not a promised
+KWOK worker settings, client QPS/burst and the global limit
+of four concurrent usage writes remain unchanged. Setup capacity is a limit, not a promised
 speedup: preparation and total runtime need not accelerate proportionally.
 
 Creation waits up to 600 real seconds for the exact expected fake node identities
@@ -150,11 +150,8 @@ and KWOK Running/Ready within 600 real seconds. These limits are never divided b
 F; timeout stops preparation with the missing resources recorded. Usage must be
 acknowledged and metrics readiness confirmed before the shared replay origin.
 
-Initial placement matches pods by namespace and workload owner and, as in the
-original Klue, places the pods that exist in allocation order: surplus pods (for
-example Succeeded/Failed pods counted as replicas at setup) stay unplaced and
-missing ones leave slots empty, each recorded as a `run.json` warning. It
-confirms each mapped `spec.nodeName` through a shared
+Initial placement matches pods by namespace and workload owner, validates full
+allocation coverage, and confirms each mapped `spec.nodeName` through a shared
 list/watch before continuing. Binds use `min(8, ceil(F))` workers (one at 1×),
 without changing client QPS or burst. The scheduler has a global 600-real-second
 deadline, bounded transient retries and cancellation; an incorrect destination,
@@ -174,13 +171,9 @@ kube-state-metrics scrape and query grid every 30 seconds. For 1×/2×/5×,
 KWOK uses 15/7.5/3 real seconds and queries use 30/15/6 real seconds.
 Reconciliation runs on monotonic deadlines even while usage events arrive
 continuously. Events and reconciliations of one workload are processed in queue
-order; independent workloads run concurrently on event workers, sharing a
-global limit of four usage writes up to 1× and `min(32, ceil(4 × F))` above
-it. Event workers are `min(8, ceil(F))` up to 1× and match the write limit
-above it, since each event waits for all of its writes. A write that would not change the pod (same
-UID and the exact usage last written successfully), or a clear for a pod already
-gone from the cache, is skipped and counted in `progress.usage.skipped`. At most
-1024 usage events are pending at once; producers wait for acknowledgements beyond that.
+order; independent workloads run concurrently on `min(8, ceil(F))` event
+workers, sharing a global limit of four usage writes. At most 1024 usage events
+are pending at once; producers wait for acknowledgements beyond that.
 
 The usage worker reads emulated pods and deployments from an in-memory
 list/watch cache that is ready before it accepts events. Reconciliation ticks

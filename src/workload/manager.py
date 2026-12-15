@@ -2,7 +2,6 @@
 This module defines the WorkloadManager class, which serves as a base class for managing workloads in a trace emulation environment.
 """
 
-import atexit
 from setup_execution import apply_independent, setup_workers
 from run_report import setup_phase, setup_progress
 import json
@@ -16,21 +15,8 @@ from util.k8s_object_applier import KubernetesObjectApplier
 import multiprocessing
 import queue
 import threading
-from workload.usage.usage_manager import (UsageManager, series_stats, usage_api_concurrency,
-                                          usage_event_workers)
-from workload.usage.usage_timeline import build_usage_timeline
+from workload.usage.usage_manager import UsageManager
 from workload.usage.usage_tracking import UsageTracker
-
-def release_queues(*queues):
-    """Let the process exit without flushing these queues to their reader.
-
-    The usage process reads ``usage_queue``, but this process holds its read
-    end too, so a feeder writing to a dead or stopped consumer gets no EPIPE:
-    it blocks once the pipe fills, and joining it would block the exit.
-    """
-    for usage_queue in queues:
-        usage_queue.cancel_join_thread()
-
 
 class WorkloadManager:
     TIME_OUT = 200
@@ -63,30 +49,15 @@ class WorkloadManager:
         # Serializes producers only; never needed to consume acknowledgements.
         self.usage_admission_lock = threading.Lock()
         self.usage_status = multiprocessing.Queue()
-        # Safety net for exits that skip tear_down: never join their feeders.
-        atexit.register(release_queues, self.usage_queue, self.usage_status)
-        api_concurrency = usage_api_concurrency(self.speed_factor)
-        event_workers = usage_event_workers(self.speed_factor, self.setup_concurrency)
-        # Above 1x usage is written as per-step series that KWOK follows by
-        # its clock; the usage process needs every future set-usage action.
-        if self.speed_factor > 1:
-            usage_timeline, usage_step, series_reason = build_usage_timeline(self.data['emulation'])
-        else:
-            usage_timeline, usage_step, series_reason = None, None, 'speed factor is not above 1x'
         self.usage_manager = UsageManager(self.usage_queue, reconcile_interval_seconds=5 / self.speed_factor,
                                           status_queue=self.usage_status,
-                                          event_workers=event_workers,
-                                          api_concurrency=api_concurrency,
-                                          usage_timeline=usage_timeline, usage_step=usage_step,
-                                          series_reason=series_reason)
-        self.usage_progress = dict(api_concurrency=api_concurrency,
-            event_workers=event_workers,
-            skipped={'patch-usage': 0, 'clear-usage': 0},
+                                          event_workers=self.setup_concurrency)
+        self.usage_progress = dict(api_concurrency=UsageManager.API_CONCURRENCY,
+            event_workers=self.setup_concurrency,
             admission=dict(limit=self.USAGE_ADMISSION_LIMIT, waits=0, wait_real=0, max_wait_real=0),
             enqueued=0, completed=0, failed=0, pending=0,
             stopped=False, errors=[], late_events=0, max_lag_real=0, total_lag_real=0,
-            max_lag_logical=0, total_lag_logical=0, worst_event=None,
-            series=series_stats(usage_step, series_reason))
+            max_lag_logical=0, total_lag_logical=0, worst_event=None)
         self.usage_tracker = UsageTracker()
         self.usage_progress.update(self.usage_tracker.summary())
         self.usage_stop_sent = False
@@ -105,8 +76,6 @@ class WorkloadManager:
         # start UsageManager process
         self.log("[INFO] Starting UsageManager")
         self.usage_manager.start()
-        # The usage process received its own copy; this one is not read here.
-        self.usage_manager.usage_timeline = None
 
         setup = self.data["setup"]
 
@@ -362,12 +331,6 @@ class WorkloadManager:
             elif kind == 'concurrency':
                 # Requested and observed worker concurrency of the usage process.
                 progress['concurrency'] = message['stats']
-            elif kind == 'skipped':
-                # Writes not issued because they could not change the cluster.
-                progress['skipped'] = message['stats']
-            elif kind == 'series':
-                # Usage series counters; enabled, step and reason are fixed at start.
-                progress['series'] = message['stats']
             elif kind == 'cache':
                 # Observation counters only; they do not prove usage progress.
                 progress['resource_cache'] = message['stats']
@@ -441,9 +404,6 @@ class WorkloadManager:
         if self.usage_progress['pending'] or not self.usage_progress['stopped']:
             raise RuntimeError('UsageManager exited without acknowledging all queued events')
 
-    def release_usage_queues(self):
-        release_queues(self.usage_queue, self.usage_status)
-
     def tear_down(self):
         if self.usage_manager.pid is None:
             return
@@ -507,15 +467,11 @@ class WorkloadManager:
             time.sleep(min(2, max(0, deadline - time.monotonic())))
 
     def wait_pods_operational(self, mapping_path=PodsMapping.PODS_AND_NODES_PATH):
-        """Confirm the same pods on their mapped nodes and KWOK Running/Ready.
-
-        Created pods without a destination (surplus pods of a partial initial
-        placement) are left unplaced, as in the original Klue.
-        """
+        """Confirm the same pods on their mapped nodes and KWOK Running/Ready."""
         with open(mapping_path, newline='') as source:
             rows = list(csv.DictReader(source))
         destinations = {(row['namespace'], row['pod']): row['node'] for row in rows}
-        if len(destinations) != len(rows) or not set(destinations) <= set(self.created_pods):
+        if len(destinations) != len(rows) or set(destinations) != set(self.created_pods):
             raise RuntimeError('Initial placement differs from created workload pods')
         deadline = time.monotonic() + self.SCHEDULING_TIMEOUT
         pending = sorted(destinations)
@@ -527,8 +483,8 @@ class WorkloadManager:
                 _request_timeout=min(10, remaining)).items)
             pods = {(pod.metadata.namespace, pod.metadata.name): pod
                     for entries in grouped.values() for pod in entries}
-            if set(pods) - set(self.created_pods):
-                raise RuntimeError(f'Unexpected workload pods after binds: {sorted(set(pods) - set(self.created_pods))}')
+            if set(pods) - set(destinations):
+                raise RuntimeError(f'Unexpected workload pods after binds: {sorted(set(pods) - set(destinations))}')
             pending = []
             for key, node in destinations.items():
                 pod = pods.get(key)

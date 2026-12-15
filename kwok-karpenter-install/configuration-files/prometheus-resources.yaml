@@ -1,10 +1,8 @@
 # kube-prometheus requests no CPU for Prometheus (10m from the operator's
 # sidecar only), so scrapes compete at minimal weight during accelerated
 # instants. Merge patch on the Prometheus resource keeps the release's
-# memory request. Collection queries a single Prometheus through the
-# ClientIP-affine Service, so the release's second replica only costs CPU.
+# memory request.
 spec:
-  replicas: 1
   resources:
     requests:
       cpu: 500m

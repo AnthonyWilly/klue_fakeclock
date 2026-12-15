@@ -27,13 +27,8 @@ The usage worker keeps FIFO order per workload, not globally. Events of one
 arrival order; independent workloads run on `min(8, ceil(F))` event workers
 (one at 1×, two at 2×), served round-robin so a long backlog of one workload
 does not delay the others. An event's usage replaces the workload's previous
-usage only when the event starts. Usage reaches KWOK as annotations on each
-emulated pod (`klue.io/usage-container`, `klue.io/usage-cpu`,
-`klue.io/usage-memory`), read by the single `klue-usage-from-annotation`
-ClusterResourceUsage. KWOK lists and converts every ClusterResourceUsage on
-each usage lookup, so one object per pod made every scrape quadratic in the
-number of pods. All usage annotation patches and clears, including cleanup and
-periodic reconciliation, share one limit of four
+usage only when the event starts. All ClusterResourceUsage creates, patches and
+deletes, including cleanup and periodic reconciliation, share one limit of four
 concurrent calls, also served round-robin per workload; every write of an event
 must finish before the event is acknowledged. A periodic reconciliation still
 queued for a workload is not queued again.
@@ -203,27 +198,15 @@ the supported whole-millisecond scrape intervals described in the README.
 
 Setup reapplies `kwok-karpenter-install/configuration-files/kube-state-metrics-resources.yaml`
 after the kube-prometheus manifests. This overlay gives kube-state-metrics
-a 100m request and 1000m limit for CPU and a 512Mi request and 2Gi limit for
-memory, and its main HTTPS proxy a 100m request and 500m limit for CPU and a
-64Mi request and 256Mi limit for memory. It preserves the telemetry proxy. The
-release's 250Mi kube-state-metrics limit was OOMKilled repeatedly with about
-4,200 emulated pods at 10×, leaving requests, limits and owner metrics
-absent. The release's 40m
+a 100m request and 1000m limit, and its main HTTPS proxy a 100m request and 500m
+limit for CPU and a 64Mi request and 256Mi limit for memory. It preserves the
+kube-state-metrics memory settings and the telemetry proxy. The release's 40m
 main-proxy limit caused scrape timeouts on a large trace even at 1×, and its
 40Mi memory limit was OOMKilled at 5× (6 s scrapes), leaving KSM gaps. These
 settings provide initial headroom; verify scrape health at each speed factor.
 Setup also repairs legacy ServiceMonitor apply metadata before reapplying the
 release manifests. Sampling intervals are updated with a patch of endpoints,
 so server-owned metadata is never saved into the last-applied configuration.
-Setup also patches Prometheus to one replica, Alertmanager to zero replicas
-and scales Grafana to zero, after the release manifests restore their
-defaults, and the minikube cluster runs etcd with `--unsafe-no-fsync`. Usage
-reaches KWOK as pod annotations, so every usage change is a pod PATCH and an
-etcd write; at 10× on a large trace these writes and CPU contention set the
-replay pace. Collection queries a single Prometheus through the
-ClientIP-affine Service and never reads alerts or dashboards, and etcd
-durability only matters if the disposable cluster crashes mid-run, so none
-of this changes the reported or collected values.
 On a fresh cluster, setup waits up to 300 real seconds for the operator to
 create the Prometheus pod, then up to 300 real seconds for it to become Ready.
 Failures remain visible in the execution log and stop setup with a nonzero code.
@@ -292,10 +275,9 @@ The derived view is for analysis; use raw physical CSVs for a new tracer input.
 
 Run these steps yourself on the target machine, using the same trace, trace
 slice, machine capacity, configuration, static/dynamic mode and KWOK version for
-all factors. Setup installs the KWOK release pinned in
-`kwok-karpenter-install/install-kwok.sh`, the one the usage expressions were
-validated with; verify the controller image after recreating a cluster. R and
-the packages used by the existing scripts are external prerequisites.
+all factors. Pin/verify the installed KWOK version: setup fetching latest must
+not silently change the controller between experiments. R and the packages used
+by the existing scripts are external prerequisites.
 
 1. Run without HPA/Karpenter, choosing distinct output directories:
 
@@ -384,69 +366,16 @@ operations on one namespace/kind/name remain serial with isolated object bodies.
 Namespaces precede applications, fake nodes precede binds, and all parallel
 results are joined. Errors stop preparation. This does not change KWOK workers,
 client QPS/burst or usage distribution; usage events keep FIFO order per
-workload and concurrent usage writes remain a global limit.
-
-Usage writes share one pool of four writers up to 1× and `min(32, ceil(4 × F))`
-above it (8 at 2×, 20 at 5×, 32 from 8×), with a Kubernetes client connection
-pool at least that large. A faster replay issues the same writes in less real
-time, so the pool grows with the factor. Each usage event waits for all of its
-writes, so above 1× usage event workers match the writers (one at 1×, 8 at 2×,
-20 at 5×, 32 from 8×); otherwise most writers would stay idle. Writes that cannot change the cluster
-are not issued: a usage patch whose pod, with the same UID, already holds the
-exact value this worker last wrote and the API server accepted, and a usage
-clear for a pod the cache no longer has in the incarnation usage was assigned
-to. The comparison uses only the worker's confirmed writes, never annotations
-seen in the cache, which may lag behind them; a failed, rejected or interrupted
-write drops the record and the next reconciliation writes again. Terminating
-pods are still cleared. Patch responses are discarded without deserialization.
-`progress.usage.skipped` counts the writes avoided; `progress.usage.api` counts
-only requests actually sent. The value KWOK reports for each pod is unchanged.
-
-Above 1×, replay usage is written as a series instead of a static value. The
-coordinator extracts every set-usage action of the trace once, grouped by
-workload and timestamp, and hands it to the usage process at start; the step is
-the smallest difference between set-usage timestamps. A replay event of step T
-writes on each emulated pod its usage for every step from T to the last step of
-the trace, plus the clock origin and factor of the event, and KWOK picks the
-current step from its wall clock (origin + T / F). The series of a workload is
-projected with the assignment engine on a copy of its state, with the current
-pods and limits fixed and every later action resolved in trace order. It is
-projected again only when the topology signature (deployment UID, pod names,
-UIDs and limits) changes, or when the real resolution of a step differs from
-the projected value or mapping; several actions of one workload at the same
-step are all resolved, and only the last one is compared. Otherwise a pod is
-patched only when this worker's confirmed series for that UID, origin and factor
-differs from the projection from T on, so most events need no write. Setup
-events, factors up to 1× and traces whose set-usage timestamps are not multiples
-of one step keep the static path; the last case is a warning.
-
-`progress.usage.series` holds `enabled`, `step`, the `reason` when disabled,
-accepted series `writes`, `steps_written`, `max_steps`, `max_patch_bytes`,
-`projections` by reason (`first`, `topology`, `divergence`), `covered_events`
-(events that needed neither a projection nor a write) and `early_writes`
-(series accepted before the scheduled time of their first step, during which
-KWOK reports the step key left by an earlier series or else the static value,
-the last step of the trace; a warning when not zero). `lag.usage`
-keeps measuring event processing, so a covered event shows a low lag even though
-KWOK switched to its value at the scheduled time of its step. Because the value
-now follows the clock rather than the replay, `usage_topology_skew` records the
-maximum and mean workload replay lag in real seconds and in steps
-(lag × F / STEP) and the one-step limit `STEP / F`; above it, usage of later
-steps was shown on the topology of earlier steps, which is a warning. The lag is
-the start delay of each workload replay entry; the time its topology calls take
-is not included, so the skew can be slightly understated.
+workload and the four concurrent usage writes remain a global limit.
 
 Setup identifies fake nodes explicitly, ignoring real-node counts and rejecting
 extra fake nodes. NodeClaims resolve their destination via `status.nodeName`.
 Pod creation requires exact per-namespace/workload-owner coverage, using the
 `deployment` label produced by the trace generator. Pre-existing workload pods
 cannot satisfy creation. Other owners/namespaces cannot fill missing coverage.
-Initial placement follows the original Klue: when an owner has more or fewer
-pods than allocation slots, the existing pods fill the slots in order and a
-`pods_mapping` warning is recorded; only duplicate pod names stop preparation.
 Creation accepts Pending pods before custom binds. Afterwards the same pod UIDs
 must appear on the mapped nodes, Running with a True Ready condition, before
-replay; surplus pods without a destination stay Pending and are not awaited. Setup uses 600-real-second global deadlines for node convergence, pod
+replay. Setup uses 600-real-second global deadlines for node convergence, pod
 creation and post-bind operational readiness, with bounded API requests. They
 are not scaled by F or used as target durations; expiry fails with pending
 identities. These are initial limits whose sufficiency needs reference-machine

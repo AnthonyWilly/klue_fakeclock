@@ -513,8 +513,8 @@ def test_expired_event_does_not_issue_an_api_call():
         worker.api_call('fake-write', call)
     call.assert_not_called()
     with pytest.raises(ReplayFidelityError):
-        worker.apply_usage(('ns', 'expired'), {})
-    worker.k8s_api.patch_namespaced_pod.assert_not_called()
+        worker.apply_cru('usage-expired', {})
+    worker.k8s_api.create_infrastructure_object.assert_not_called()
 
 
 def test_writer_reuse_does_not_leak_event_deadline():

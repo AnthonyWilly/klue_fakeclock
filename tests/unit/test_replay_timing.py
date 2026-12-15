@@ -296,12 +296,10 @@ def test_usage_process_uses_serialized_interval(monkeypatch):
     from test_usage_resource_cache import make_cache
     monkeypatch.setattr(usage_module, 'ResourceCache', lambda *a, **k: make_cache(start=False))
     usage = UsageManager(queue, reconcile_interval_seconds=2.5)
-    # The parent liveness check would otherwise shorten the wait.
-    monkeypatch.setattr(UsageManager, 'PARENT_CHECK_INTERVAL', 10)
     monkeypatch.setattr(usage_module.time, 'monotonic', lambda: 100)
     usage.run()
     queue.get.assert_called_once_with(timeout=2.5)
-    usage_module.K8SAPI.assert_called_once_with(timeout=200, pool_size=UsageManager.API_CONCURRENCY + 4)
+    usage_module.K8SAPI.assert_called_once_with(timeout=200)
 
 
 def test_deployment_mutations_return_the_api_response_and_record_identity():

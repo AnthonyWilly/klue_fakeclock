@@ -44,16 +44,7 @@ def test_prometheus_cpu_request_keeps_memory_request(tmp_path):
                       spec=dict(replicas=2, resources=dict(requests=dict(memory='400Mi'))))
     merged = local_patch(tmp_path, prometheus, CONFIG / 'prometheus-resources.yaml', 'merge')
     assert merged['spec']['resources'] == dict(requests=dict(cpu='500m', memory='400Mi'))
-    assert merged['spec']['replicas'] == 1
-
-
-def test_alertmanager_overlay_stops_replicas(tmp_path):
-    alertmanager = dict(apiVersion='monitoring.coreos.com/v1', kind='Alertmanager',
-                        metadata=dict(name='main', namespace='monitoring'),
-                        spec=dict(replicas=3, resources=dict(requests=dict(memory='100Mi'))))
-    merged = local_patch(tmp_path, alertmanager, CONFIG / 'alertmanager-replicas.yaml', 'merge')
-    assert merged['spec']['replicas'] == 0
-    assert merged['spec']['resources'] == dict(requests=dict(memory='100Mi'))
+    assert merged['spec']['replicas'] == 2
 
 
 def test_install_scripts_apply_the_overlays():
@@ -63,6 +54,5 @@ def test_install_scripts_apply_the_overlays():
     assert install.index('kwok-controller-resources.yaml') > install.index('/kwok.yaml')
     assert 'prometheus-resources.yaml' in setup
     assert setup.index('prometheus-resources.yaml') > setup.index('kubectl apply -f kube-prometheus/manifests/')
-    assert setup.index('alertmanager-replicas.yaml') > setup.index('kubectl apply -f kube-prometheus/manifests/')
     for name in ('kwok-controller-resources.yaml', 'prometheus-resources.yaml'):
         assert 'limits' not in yaml.safe_load((CONFIG / name).read_text())['spec'].__repr__()

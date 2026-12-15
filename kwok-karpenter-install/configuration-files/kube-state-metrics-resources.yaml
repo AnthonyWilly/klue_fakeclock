@@ -1,10 +1,8 @@
 # CPU headroom for large emulated workloads, and memory headroom for the
 # kube-rbac-proxy-main sidecar: with accelerated replay (scrape every few real
 # seconds over thousands of pods) the release's 40Mi limit is OOMKilled and
-# KSM samples go missing. kube-state-metrics itself also needs memory beyond
-# the release's 250Mi: with ~4,200 pods it was OOMKilled 80 times in one run,
-# leaving requests, limits and owner metrics absent. Strategic merge preserves
-# the release's other settings, authentication, arguments and telemetry sidecar.
+# KSM samples go missing. Strategic merge preserves the release's other
+# settings, authentication, arguments and telemetry sidecar.
 spec:
   template:
     spec:
@@ -13,10 +11,8 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 512Mi
             limits:
               cpu: 1000m
-              memory: 2Gi
         - name: kube-rbac-proxy-main
           resources:
             requests:

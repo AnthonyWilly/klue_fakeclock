@@ -42,9 +42,6 @@ def test_resource_overlay_preserves_release_configuration_and_vpa_arguments(tmp_
     expected_containers = expected['spec']['template']['spec']['containers']
     expected_containers[0]['resources']['requests']['cpu'] = '100m'
     expected_containers[0]['resources']['limits']['cpu'] = '1000m'
-    # The release's 250Mi limit is OOMKilled with thousands of emulated pods.
-    expected_containers[0]['resources']['requests']['memory'] = '512Mi'
-    expected_containers[0]['resources']['limits']['memory'] = '2Gi'
     expected_containers[1]['resources']['requests']['cpu'] = '100m'
     expected_containers[1]['resources']['limits']['cpu'] = '500m'
     # The sidecar proxies every KSM scrape; 40Mi is OOMKilled under accelerated replay.

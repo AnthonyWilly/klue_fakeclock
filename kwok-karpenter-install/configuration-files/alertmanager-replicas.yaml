@@ -1,4 +1,0 @@
-# Collection never reads alerts. Merge patch on the Alertmanager resource
-# stops its pods; Prometheus only logs failed alert deliveries.
-spec:
-  replicas: 0

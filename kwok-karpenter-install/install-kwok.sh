@@ -8,14 +8,13 @@ fi
 
 # KWOK repository
 KWOK_REPO=kubernetes-sigs/kwok
-# Pinned: the usage expressions in configuration-files/usage-from-annotation.yaml
-# were validated against this release's CEL functions (Now, UnixSecond, Quantity).
-KWOK_RELEASE=v0.8.0
+# Get latest
+KWOK_LATEST_RELEASE=$(curl "https://api.github.com/repos/${KWOK_REPO}/releases/latest" | jq -r '.tag_name')
 
-kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_RELEASE}/kwok.yaml"
+kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_LATEST_RELEASE}/kwok.yaml"
 
-kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_RELEASE}/stage-fast.yaml"
-kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_RELEASE}/metrics-usage.yaml"
+kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_LATEST_RELEASE}/stage-fast.yaml"
+kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_LATEST_RELEASE}/metrics-usage.yaml"
 
 # Setup Metrics Server and Usage Metric
 
@@ -24,8 +23,6 @@ kubectl apply -f configuration-files/usage-metrics.yaml
 minikube addons enable metrics-server
 
 kubectl delete clusterresourceusage usage-from-annotation --ignore-not-found=true
-# Usage comes from pod annotations through a single ClusterResourceUsage.
-kubectl apply -f "$SCRIPT_DIR/configuration-files/usage-from-annotation.yaml" || exit $?
 
 # Release runs the controller as BestEffort; reserve CPU so metrics scrapes
 # survive the pod and usage bursts of accelerated replay.

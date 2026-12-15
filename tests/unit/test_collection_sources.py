@@ -74,7 +74,7 @@ def test_mixed_origins_readiness_and_atomic_export(tmp_path, factor):
 
 
 @pytest.mark.parametrize('factor,age', [(2, 16.942), (5, 6.002)])
-def test_stale_kwok_blocks_readiness_but_is_omitted_from_batch(tmp_path, factor, age):
+def test_stale_kwok_blocks_readiness_and_batch_without_advancing_cursor(tmp_path, factor, age):
     collector, data = setup_sources(tmp_path, factor)
     collector.api = lambda endpoint, params: data if endpoint == 'targets' else {
         'result': [dict(metric=s['metric'], value=s['values'][0])
@@ -82,17 +82,16 @@ def test_stale_kwok_blocks_readiness_but_is_omitted_from_batch(tmp_path, factor,
     with pytest.raises(CollectionError, match='kwok-controller.*max_age='):
         collector.wait_ready(collector.intervals, timeout=0, unix_time=lambda: 1000)
     queries(collector, kwok_age=age)
+    cursor = CollectionCursor(1000, collector.step)
     output = tmp_path / 'csv'
+    with pytest.raises(CollectionError, match='stale scrape'):
+        collector.collect(1000, 1000, output)
+    assert cursor.next_index == 0 and not output.exists() and not collector._last_written
+    queries(collector)
     collector.collect(1000, 1000, output)
-    # Only the stale KWOK points are dropped; kubelet and KSM rows are written.
-    rows = list(csv.DictReader((output / 'container_cpu_usage_seconds_total.csv').open()))
-    assert [row['job'] for row in rows] == ['kubelet']
-    assert (output / 'kube_pod_owner.csv').exists()
-    summary = collector.stale_summary()
-    assert summary['by_metric'] == {'container_cpu_usage_seconds_total': 1,
-                                    'container_memory_usage_bytes': 1, 'container_memory_working_set_bytes': 1}
-    # Kubelet memory remains, so no instant lacks a required metric.
-    assert summary['missing_instants'] == 0
+    collector.collect(1000, 1000, output)
+    cursor.commit(0)
+    assert len(list(csv.DictReader((output / 'container_cpu_usage_seconds_total.csv').open()))) == 2
 
 
 @pytest.mark.parametrize('timeout,age,valid', [
@@ -152,21 +151,22 @@ def test_unknown_origins_missing_timestamps_and_full_label_join(tmp_path):
     result = samples('optional', [1000], KUBELET)
     for sources in ([], samples('optional', [1000], dict(KUBELET, pod='different'))):
         collector.request_metrics = Mock(return_value=sources)
-        kept, omitted = collector.omit_stale_samples('optional', result, 1000, 1000)
-        assert kept == [] and [t for _, _, t in omitted] == [1000]
+        with pytest.raises(CollectionError, match='missing or stale'):
+            collector.validate_source_samples('optional', result, 1000, 1000)
     # __name__ is deliberately excluded from the timestamp join.
     source = copy.deepcopy(result)
     source[0]['metric']['__name__'] = 'timestamp'
     source[0]['values'] = [[1000.0004, '990']]
     collector.request_metrics = Mock(return_value=source)
-    assert collector.omit_stale_samples('optional', result, 1000, 1000) == (result, [])
+    collector.validate_source_samples('optional', result, 1000, 1000)
 
 
 def test_optional_present_obeys_origin_and_freshness(tmp_path):
     collector, _ = setup_sources(tmp_path)
     queries(collector)
     original = collector.request_metrics
-    for labels, age in [(dict(KUBELET, instance='unknown'), 0), (KUBELET, 40.002)]:
+    for labels, age, error in [(dict(KUBELET, instance='unknown'), 0, 'unresolved'),
+                                (KUBELET, 40.002, 'stale scrape')]:
         def query(metric, start, end):
             if 'karpenter' in metric:
                 result = samples('karpenter_pods_state', [start], labels)
@@ -175,15 +175,9 @@ def test_optional_present_obeys_origin_and_freshness(tmp_path):
                 return result
             return original(metric, start, end)
         collector.request_metrics = query
-        if age:
-            # A stale optional point is omitted, never written from lookback.
+        with pytest.raises(CollectionError, match=error):
             collector.collect(1000, 1000, tmp_path / 'csv')
-            assert not (tmp_path / 'csv' / 'karpenter_pods_state.csv').exists()
-            assert collector.stale_summary()['by_metric'] == {'karpenter_pods_state': 1}
-        else:
-            with pytest.raises(CollectionError, match='unresolved'):
-                collector.collect(1000, 1000, tmp_path / 'csv')
-            assert not (tmp_path / 'csv').exists()
+        assert not (tmp_path / 'csv').exists()
 
 
 def test_catalog_retains_removed_targets_for_historical_export(tmp_path):
@@ -227,37 +221,6 @@ def test_equivalent_kwok_node_targets_and_real_timeout(tmp_path):
     collector._source_policies.clear()
     collector.targets(collector.intervals)
     assert collector.source_policy(dict(job='kwok-controller', instance='exporter'))[1] == (7.5, 1)
-    queries(collector, kwok_age=8.501)
-    collector.collect(1000, 1000, tmp_path / 'csv')
-    assert collector.stale_summary()['missing_points'] == 0
     queries(collector, kwok_age=8.502)
-    collector.collect(1001, 1001, tmp_path / 'csv')
-    assert collector.stale_summary()['by_metric']['container_cpu_usage_seconds_total'] == 1
-
-
-def test_readiness_measures_age_at_query_evaluation_not_wall_clock(tmp_path):
-    # Slow HTTP round trips and parsing of thousands of series must not turn
-    # a fresh sample stale: Prometheus evaluated the query at t=1000.
-    collector, data = setup_sources(tmp_path, 10)
-    collector.api = lambda endpoint, params: data if endpoint == 'targets' else {
-        'result': [dict(metric=s['metric'], value=s['values'][0]) for s in vectors(params['query'][10:-1])]}
-    assert collector.wait_ready(collector.intervals, timeout=0, unix_time=lambda: 1000 + 60) == {
-        'kwok': 1.5, 'kube_state_metrics': 3.0}
-
-
-def test_readiness_timeout_reports_the_last_real_failure(tmp_path):
-    collector, data = setup_sources(tmp_path, 10)
-    calls = []
-    def api(endpoint, params):
-        if endpoint == 'targets':
-            return data
-        calls.append(endpoint)
-        if len(calls) > 1:
-            raise CollectionError('real HTTP collection deadline exceeded')
-        return {'result': [dict(metric=s['metric'], value=s['values'][0])
-                           for s in vectors(params['query'][10:-1], kwok_age=60)]}
-    collector.api = api
-    now = [0]
-    with pytest.raises(CollectionError, match='deadline exceeded; last readiness failure: .*stale scrape'):
-        collector.wait_ready(collector.intervals, timeout=1, monotonic=lambda: now[0],
-                             wait=lambda seconds: now.__setitem__(0, now[0] + seconds))
+    with pytest.raises(CollectionError, match='max_age=8.5'):
+        collector.collect(1000, 1000, tmp_path / 'csv')

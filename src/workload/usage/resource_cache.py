@@ -298,11 +298,6 @@ class ResourceCache:
                                == self.deployment_versions.get(workload_key, 0)),
             generation=self.generation)
 
-    def pod_uid(self, pod_key):
-        """UID of the pod indexed under ``(namespace, name)``, live or not."""
-        with self.condition:
-            return self.pod_names.get(pod_key)
-
     def confirm_absent(self, view):
         """Record an authoritative absence unless the key changed since ``view``."""
         with self.condition:

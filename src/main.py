@@ -7,8 +7,7 @@ files to simulate cluster behavior.
 import argparse
 from contextlib import nullcontext
 from experiment_clock import validate_speed_factor
-from run_report import CLEANUP_STAGES, RunReport, echo_line
-import faulthandler
+from run_report import RunReport
 import signal
 from kwok_config import read_workers
 import os
@@ -111,24 +110,16 @@ def main(argv=None):
     report = RunReport(args.output_dir, resume=bool(os.environ.get('KLUE_RUN_ID')), trace_path=args.trace_path)
     if os.environ.get('KLUE_RUN_ID') and report.data['run_id'] != os.environ['KLUE_RUN_ID']:
         raise ValueError('shell run identity does not match output directory')
-    # `kill -USR1 <pid>` dumps every thread's stack if the coordinator stalls.
-    stacks = open(report.output_dir / 'faulthandler.log', 'a')
-    faulthandler.register(signal.SIGUSR1, file=stacks, all_threads=True)
-    handled = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-    previous = {signum: signal.getsignal(signum) for signum in handled}
-    finalizing = False
+    previous_term = signal.getsignal(signal.SIGTERM)
+    previous_int = signal.getsignal(signal.SIGINT)
     def interrupted(signum, frame):
-        # Runs between any two bytecodes of the main thread, possibly inside a
-        # report save or holding its lock: record only, no lock and no I/O.
-        # The first signal stops the replay; later ones (Ctrl-C reaches the
-        # process from its group and again from the shell) must not abort
-        # cleanup or finalization. The report records each one on its next save.
-        first = not report.interruption_requested
-        report.request_interruption(signum)
-        if first and not finalizing and report.data['stage'] not in CLEANUP_STAGES:
-            raise KeyboardInterrupt(f'received signal {signum}')
-    for signum in handled:
-        signal.signal(signum, interrupted)
+        if report.data['stage'] in ('collection', 'teardown', 'archive'):
+            report.interruption_requested = True
+            report.issue(f'received signal {signum}; completing bounded cleanup', component='main')
+            return
+        raise KeyboardInterrupt(f'received signal {signum}')
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
     try:
         instance = Main(args.trace_path, args.nodepool_path,
                         args.karpenter == 'karpenter-on',
@@ -143,24 +134,16 @@ def main(argv=None):
         instance.run_manager()
         return 0
     except BaseException as error:
-        finalizing = True
-        # Finalize before any terminal output: a dead log pipe or a stalled
-        # terminal must never leave the run report running.
-        line = None
         if report.data['status'] == 'running':
-            line = report.issue(error, component='main', echo=False)
+            report.issue(error, component='main')
             report.finish(interrupted=isinstance(error, (KeyboardInterrupt, SystemExit)))
-        if line is not None:
-            echo_line(line)
         if isinstance(error, ValueError) and report.data['stage'] == 'validation':
             parser.error(str(error))
-        echo_line(f"Emulation {report.data['status']}: {report.path}")
+        print(f"Emulation {report.data['status']}: {report.path}")
         return 130 if report.data['status'] == 'interrupted' else 1
     finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-        faulthandler.unregister(signal.SIGUSR1)
-        stacks.close()
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
 
 
 if __name__ == "__main__":

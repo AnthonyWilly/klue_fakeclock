@@ -236,17 +236,17 @@ def test_worker_acknowledges_actual_reconciliation_and_fifo_stop():
     assert parent.usage_progress['pending'] == 0
 
 
-def test_usage_write_error_is_failed_ack_and_does_not_drop_next_event():
+def test_usage_cru_error_is_failed_ack_and_does_not_drop_next_event():
     events, statuses = queue.Queue(), queue.Queue()
     events.put(dict(namespace='ns', name='bad', event_id=1))
     events.put(dict(namespace='ns', name='good', event_id=2))
     events.put('STOP')
     worker = UsageManager(events, status_queue=statuses)
     worker.k8s_api = Mock()
-    worker.k8s_api.patch_namespaced_pod.side_effect = ApiException(status=403)
-    worker.handle_set_usage_event = Mock(side_effect=[RuntimeError('usage failed'), APPLIED])
-    with pytest.raises(RuntimeError, match='pod ns/example'):
-        worker.apply_usage(('ns', 'example'), {})
+    worker.k8s_api.create_infrastructure_object.side_effect = ApiException(status=403)
+    worker.handle_set_usage_event = Mock(side_effect=[RuntimeError('CRU failed'), APPLIED])
+    with pytest.raises(RuntimeError, match='CRU example'):
+        worker.apply_cru('example', {})
     activity = statuses.get_nowait()
     assert activity['kind'] == 'activity'
     assert activity['stats']['failures'] == 1

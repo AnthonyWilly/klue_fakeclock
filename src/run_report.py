@@ -4,7 +4,6 @@ Only one process owns the report at a time. Threads serialize updates and reader
 always see a complete JSON document, including when the writer is interrupted.
 """
 import argparse
-from collections import deque
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
@@ -19,22 +18,8 @@ import re
 from datetime import datetime, timezone
 
 
-# Exit codes of a step stopped by SIGHUP, SIGINT or SIGTERM (128 + signal).
-INTERRUPTED_EXIT_CODES = (129, 130, 143)
-# Stages whose cleanup is bounded: a signal there is recorded, never raised.
-CLEANUP_STAGES = ('collection', 'teardown', 'archive')
-
-
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def echo_line(line):
-    """Best-effort terminal output; a closed or broken stdout is not an error."""
-    try:
-        print(line, flush=True)
-    except OSError:
-        pass
 
 
 class RunReport:
@@ -44,8 +29,6 @@ class RunReport:
         self.monotonic = monotonic or time.monotonic
         self.lock = threading.RLock()
         self.interruption_requested = False
-        # (signal, stage) recorded by signal handlers, reported by the next save.
-        self.pending_signals = deque()
         run_id = uuid.uuid4().hex
         if resume and not output_dir:
             raise ValueError('resuming a run requires its output directory')
@@ -98,19 +81,8 @@ class RunReport:
                 phases={}, progress={}, lag={}, errors=[], warnings=[], error_count=0, warning_count=0)
             self.save()
 
-    def request_interruption(self, signum):
-        """Record a signal. Safe in a signal handler: no lock, no I/O."""
-        self.pending_signals.append((signum, self.data.get('stage')))
-        self.interruption_requested = True
-
     def save(self):
         with self.lock:
-            while self.pending_signals:
-                signum, stage = self.pending_signals.popleft()
-                message = f'received signal {signum}'
-                if stage in CLEANUP_STAGES:
-                    message += '; completing bounded cleanup'
-                self._record_issue(message, warning=False, component='main', stage=stage)
             fd, name = tempfile.mkstemp(prefix='.run-', suffix='.tmp', dir=self.output_dir)
             try:
                 with os.fdopen(fd, 'w') as stream:
@@ -200,33 +172,19 @@ class RunReport:
                 code = event['exit_code']
                 self.phase_progress(name, failed=int(code != 0))
                 self.end_phase(name, ended=event['time'], result=(
-                    'interrupted' if code in INTERRUPTED_EXIT_CODES else 'failed' if code else 'completed'))
+                    'interrupted' if code in (130, 143) else 'failed' if code else 'completed'))
 
-    def _record_issue(self, message, *, warning, component, stage=None, **context):
+    def issue(self, message, *, warning=False, component='coordinator', stage=None, **context):
         with self.lock:
             key = 'warnings' if warning else 'errors'
             self.data['warning_count' if warning else 'error_count'] += 1
             detail = dict(timestamp=utc_now(), stage=stage or self.data['stage'],
                           component=component, message=str(message), **context)
+            # Keep full context in the execution log even when JSON details are capped.
+            print(f"[RUN] {key}: {json.dumps(detail)}", flush=True)
             if len(self.data[key]) < self.DETAIL_LIMIT:
                 self.data[key].append(detail)
-            # Keep full context in the execution log even when JSON details are capped.
-            return f"[RUN] {key}: {json.dumps(detail)}"
-
-    def issue(self, message, *, warning=False, component='coordinator', stage=None, echo=True, **context):
-        """Record and save an issue, then echo it outside the lock.
-
-        A blocked or broken terminal delays or loses only the echo, never the
-        report. With ``echo=False`` the line is returned for the caller to echo.
-        """
-        with self.lock:
-            line = self._record_issue(message, warning=warning, component=component,
-                                      stage=stage, **context)
             self.save()
-        if echo:
-            echo_line(line)
-            return None
-        return line
 
     def trace(self, path, role):
         path = Path(path).resolve()
@@ -296,7 +254,6 @@ def main():
                      and value is not None}
     report = RunReport(args.output_dir, configuration=configuration, trace_path=args.trace_path) if args.action == 'init' else None
     if args.action == 'init':
-        # The shell reads the output directory from here: failure stays an error.
         print(report.output_dir)
         return
     # Shell finalization is deliberately idempotent and preserves Python errors.
@@ -309,7 +266,7 @@ def main():
         report.begin_phase(args.phase, parent=args.parent, concurrency=1)
     elif args.action == 'end':
         report.phase_progress(args.phase, failed=int(args.exit_code != 0))
-        report.end_phase(args.phase, result='interrupted' if args.exit_code in INTERRUPTED_EXIT_CODES else 'failed' if args.exit_code else 'completed')
+        report.end_phase(args.phase, result='interrupted' if args.exit_code in (130, 143) else 'failed' if args.exit_code else 'completed')
     elif args.action == 'import':
         report.import_measurements(args.measurements)
     elif args.action == 'stage':
@@ -322,7 +279,7 @@ def main():
     else:
         if args.exit_code:
             report.issue(f'external command exited with code {args.exit_code}', component='shell')
-        report.finish(interrupted=args.exit_code in INTERRUPTED_EXIT_CODES)
+        report.finish(interrupted=args.exit_code in (130, 143))
 
 
 if __name__ == '__main__':
