@@ -388,7 +388,9 @@ workload and concurrent usage writes remain a global limit.
 Usage writes share one pool of four writers up to 1× and `min(32, ceil(4 × F))`
 above it (8 at 2×, 20 at 5×, 32 from 8×), with a Kubernetes client connection
 pool at least that large. A faster replay issues the same writes in less real
-time, so the pool grows with the factor. Writes that cannot change the cluster
+time, so the pool grows with the factor. Each usage event waits for all of its
+writes, so above 1× usage event workers match the writers (one at 1×, 8 at 2×,
+20 at 5×, 32 from 8×); otherwise most writers would stay idle. Writes that cannot change the cluster
 are not issued: a usage patch whose pod, with the same UID, already holds the
 exact value this worker last wrote and the API server accepted, and a usage
 clear for a pod the cache no longer has in the incarnation usage was assigned

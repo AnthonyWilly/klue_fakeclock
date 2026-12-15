@@ -31,6 +31,18 @@ def usage_api_concurrency(speed_factor):
     return min(MAX_API_CONCURRENCY, math.ceil(BASE_API_CONCURRENCY * speed_factor))
 
 
+def usage_event_workers(speed_factor, setup_concurrency):
+    """Usage event workers for a speed factor.
+
+    Up to 1x the baseline keeps the setup concurrency. Each event waits for
+    all of its writes, so above 1x fewer event workers than writers would
+    leave writers idle; events then grow with the writers.
+    """
+    if speed_factor <= 1:
+        return setup_concurrency
+    return max(setup_concurrency, usage_api_concurrency(speed_factor))
+
+
 class UsageManager(multiprocessing.Process):
     """
     Background process responsible for the usage KWOK reports for emulated pods.

@@ -174,9 +174,10 @@ kube-state-metrics scrape and query grid every 30 seconds. For 1×/2×/5×,
 KWOK uses 15/7.5/3 real seconds and queries use 30/15/6 real seconds.
 Reconciliation runs on monotonic deadlines even while usage events arrive
 continuously. Events and reconciliations of one workload are processed in queue
-order; independent workloads run concurrently on `min(8, ceil(F))` event
-workers, sharing a global limit of four usage writes up to 1× and
-`min(32, ceil(4 × F))` above it. A write that would not change the pod (same
+order; independent workloads run concurrently on event workers, sharing a
+global limit of four usage writes up to 1× and `min(32, ceil(4 × F))` above
+it. Event workers are `min(8, ceil(F))` up to 1× and match the write limit
+above it, since each event waits for all of its writes. A write that would not change the pod (same
 UID and the exact usage last written successfully), or a clear for a pod already
 gone from the cache, is skipped and counted in `progress.usage.skipped`. At most
 1024 usage events are pending at once; producers wait for acknowledgements beyond that.

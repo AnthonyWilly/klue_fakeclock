@@ -11,7 +11,7 @@ from test_run_lifecycle import usage_parent
 from test_usage_resource_cache import caches, pod as cached_pod  # noqa: F401  (fixture)
 from util.k8s_objects import pod_usage_annotations as annotations
 from workload.manager import WorkloadManager
-from workload.usage.usage_manager import UsageManager, usage_api_concurrency
+from workload.usage.usage_manager import UsageManager, usage_api_concurrency, usage_event_workers
 
 KEY = ('ns', 'p0')
 WORKLOAD = ('ns', 'app')
@@ -208,8 +208,13 @@ def test_writers_grow_with_the_speed_factor(factor, writers):
     assert usage_api_concurrency(factor) == writers
 
 
-@pytest.mark.parametrize('factor, writers', [(1, 4), (2, 8), (10, 32), (20, 32)])
-def test_workload_manager_configures_usage_writers(tmp_path, monkeypatch, factor, writers):
+@pytest.mark.parametrize('factor, setup, events', [(.5, 1, 1), (1, 1, 1), (2, 2, 8), (5, 5, 20), (10, 8, 32), (20, 8, 32)])
+def test_event_workers_keep_the_baseline_and_follow_writers_above_1x(factor, setup, events):
+    assert usage_event_workers(factor, setup) == events
+
+
+@pytest.mark.parametrize('factor, writers, events', [(1, 4, 1), (2, 8, 8), (10, 32, 32), (20, 32, 32)])
+def test_workload_manager_configures_usage_writers(tmp_path, monkeypatch, factor, writers, events):
     path = tmp_path / 'workload.json'
     path.write_text(json.dumps({'emulation': []}))
     monkeypatch.setattr('workload.manager.K8SAPI', Mock())
@@ -217,6 +222,8 @@ def test_workload_manager_configures_usage_writers(tmp_path, monkeypatch, factor
     instance = WorkloadManager(path, 'dynamic', False, factor)
     assert instance.usage_manager.api_concurrency == writers
     assert instance.usage_progress['api_concurrency'] == writers
+    assert instance.usage_manager.event_workers == events
+    assert instance.usage_progress['event_workers'] == events
     assert instance.usage_progress['skipped'] == {'patch-usage': 0, 'clear-usage': 0}
 
 
