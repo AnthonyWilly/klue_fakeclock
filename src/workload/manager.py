@@ -2,6 +2,7 @@
 This module defines the WorkloadManager class, which serves as a base class for managing workloads in a trace emulation environment.
 """
 
+import atexit
 from setup_execution import apply_independent, setup_workers
 from run_report import setup_phase, setup_progress
 import json
@@ -17,6 +18,17 @@ import queue
 import threading
 from workload.usage.usage_manager import UsageManager, usage_api_concurrency, usage_event_workers
 from workload.usage.usage_tracking import UsageTracker
+
+def release_queues(*queues):
+    """Let the process exit without flushing these queues to their reader.
+
+    The usage process reads ``usage_queue``, but this process holds its read
+    end too, so a feeder writing to a dead or stopped consumer gets no EPIPE:
+    it blocks once the pipe fills, and joining it would block the exit.
+    """
+    for usage_queue in queues:
+        usage_queue.cancel_join_thread()
+
 
 class WorkloadManager:
     TIME_OUT = 200
@@ -49,6 +61,8 @@ class WorkloadManager:
         # Serializes producers only; never needed to consume acknowledgements.
         self.usage_admission_lock = threading.Lock()
         self.usage_status = multiprocessing.Queue()
+        # Safety net for exits that skip tear_down: never join their feeders.
+        atexit.register(release_queues, self.usage_queue, self.usage_status)
         api_concurrency = usage_api_concurrency(self.speed_factor)
         event_workers = usage_event_workers(self.speed_factor, self.setup_concurrency)
         self.usage_manager = UsageManager(self.usage_queue, reconcile_interval_seconds=5 / self.speed_factor,
@@ -410,6 +424,9 @@ class WorkloadManager:
         self.check_usage(stopping=True)
         if self.usage_progress['pending'] or not self.usage_progress['stopped']:
             raise RuntimeError('UsageManager exited without acknowledging all queued events')
+
+    def release_usage_queues(self):
+        release_queues(self.usage_queue, self.usage_status)
 
     def tear_down(self):
         if self.usage_manager.pid is None:

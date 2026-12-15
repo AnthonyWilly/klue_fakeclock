@@ -459,6 +459,9 @@ class Manager:
             interrupted = isinstance(error, (KeyboardInterrupt, SystemExit))
             report.issue(error, component='coordinator', **getattr(error, 'details', {}))
         finally:
+            # First, so that an exit from anywhere below never joins a queue
+            # feeder blocked on a usage process that died.
+            self.workload_manager.release_usage_queues()
             self.clock.cancel.set()
             for thread in threads:
                 thread.join(timeout=1)

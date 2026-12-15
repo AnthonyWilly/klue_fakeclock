@@ -136,7 +136,7 @@ export KLUE_RUN_ID
 KLUE_RUN_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "$OUTPUT_DIR/run.json") || exit $?
 finish_report() {
     local code=$?
-    trap - EXIT INT TERM
+    trap - EXIT INT TERM HUP
     if [[ -n ${KLUE_SETUP_MEASUREMENTS:-} ]]; then
         python3 "$REPORT_HELPER" import --output-dir "$OUTPUT_DIR" --measurements "$KLUE_SETUP_MEASUREMENTS"
     fi
@@ -147,7 +147,7 @@ trap finish_report EXIT
 ACTIVE_PID=""
 handle_signal() {
     local signal=$1 code=$2
-    trap '' INT TERM
+    trap '' INT TERM HUP
     if [[ -n $ACTIVE_PID ]]; then
         kill -s "$signal" "$ACTIVE_PID" 2>/dev/null || true
         wait "$ACTIVE_PID" || true
@@ -172,8 +172,12 @@ run_setup() {
 }
 trap 'handle_signal INT 130' INT
 trap 'handle_signal TERM 143' TERM
+trap 'handle_signal HUP 129' HUP
 LOG_FILE="$OUTPUT_DIR/emulation.log"
-exec > >(tee -a "$LOG_FILE") 2>&1
+# Ctrl-C and a terminal hangup reach the whole process group. The log keeps
+# running until every writer closes it; a broken outer pipe (`| tee` over a
+# dropped SSH session) stops only the terminal copy, never the log file.
+exec > >(trap '' INT HUP; exec tee -i -p -a "$LOG_FILE") 2>&1
 
 # Validação das flags
 if [[ -z $ENVIRONMENT ]]; then

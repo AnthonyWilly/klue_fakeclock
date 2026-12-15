@@ -1,6 +1,7 @@
 from concurrent.futures import TimeoutError as FutureTimeout
 import multiprocessing
 import queue
+import signal
 import time
 import math
 from contextlib import nullcontext
@@ -43,6 +44,20 @@ def usage_event_workers(speed_factor, setup_concurrency):
     return max(setup_concurrency, usage_api_concurrency(speed_factor))
 
 
+class ParentExited(Exception):
+    """The coordinator process ended without stopping its usage process."""
+
+
+def parent_exited():
+    """True when this process is a child and its coordinator is gone.
+
+    ``parent_process`` follows the process that started this one under every
+    start method; ``os.getppid`` would name the forkserver instead.
+    """
+    parent = multiprocessing.parent_process()
+    return parent is not None and not parent.is_alive()
+
+
 class UsageManager(multiprocessing.Process):
     """
     Background process responsible for the usage KWOK reports for emulated pods.
@@ -80,6 +95,8 @@ class UsageManager(multiprocessing.Process):
     # Real time accepted events get to finish after a failure or interruption.
     CANCEL_TIMEOUT = 5
     WRITER_STOP_TIMEOUT = 5
+    # Longest real wait for an event before checking that the coordinator lives.
+    PARENT_CHECK_INTERVAL = 1
 
     def __init__(self, queue, reconcile_interval_seconds=RECONCILE_INTERVAL_SECONDS, status_queue=None,
                  event_workers=1, api_concurrency=API_CONCURRENCY):
@@ -138,6 +155,8 @@ class UsageManager(multiprocessing.Process):
         self.api_lock = None
         self.usage_executor = None
         self.dispatcher = None
+        # Set once the coordinator is gone: nobody reads the status queue.
+        self.orphaned = False
         # Completion deadline of the event running on the current thread.
         self.event_scope = threading.local()
 
@@ -166,8 +185,12 @@ class UsageManager(multiprocessing.Process):
 
         Process every event and reconcile on monotonic periodic deadlines,
         including when the queue remains continuously occupied.
-        """
 
+        Ctrl-C and a terminal hangup reach the whole process group; only the
+        coordinator stops this process, through STOP, terminate or kill.
+        """
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
         try:
             self.k8s_api = K8SAPI(timeout=self.TIME_OUT,
                                   pool_size=self.api_concurrency + self.EXTRA_CONNECTIONS)
@@ -190,6 +213,8 @@ class UsageManager(multiprocessing.Process):
             finally:
                 if not self.resource_cache.stop(self.CACHE_STOP_TIMEOUT):
                     self.log("[WARN] resource cache threads did not stop in time")
+        except ParentExited:
+            self.log("[WARN] coordinator exited; stopping without further writes")
         except BaseException as error:
             self.emit(kind='fatal', message=str(error))
             raise
@@ -222,7 +247,7 @@ class UsageManager(multiprocessing.Process):
                 self.emit(kind='activity', action=action, stats=dict(stats))
 
     def emit(self, **message):
-        if self.status_queue is not None:
+        if self.status_queue is not None and not self.orphaned:
             self.status_queue.put(message)
 
     def emit_cache(self, stats=None):
@@ -275,6 +300,8 @@ class UsageManager(multiprocessing.Process):
         dispatcher = self.dispatcher
         deadline = monotonic() + self.reconcile_interval_seconds
         while True:
+            if parent_exited():
+                self.abandon()
             dispatcher.check()
             now = monotonic()
             if now >= deadline:
@@ -287,7 +314,8 @@ class UsageManager(multiprocessing.Process):
                 now = monotonic()
                 deadline += (int((now - deadline) // self.reconcile_interval_seconds) + 1) * self.reconcile_interval_seconds
             try:
-                event = self.queue.get(timeout=max(0, deadline - monotonic()))
+                event = self.queue.get(timeout=min(self.PARENT_CHECK_INTERVAL,
+                                                   max(0, deadline - monotonic())))
             except queue.Empty:
                 continue
             if event == "STOP":
@@ -303,6 +331,15 @@ class UsageManager(multiprocessing.Process):
                 self.emit(kind='stopped')
                 break
             self.submit_event(event, monotonic)
+
+    def abandon(self):
+        """Stop admitting events and stop reporting to a coordinator that is gone."""
+        self.orphaned = True
+        # Unread status messages must not hold this process at exit.
+        cancel = getattr(self.status_queue, 'cancel_join_thread', None)
+        if cancel is not None:
+            cancel()
+        raise ParentExited('coordinator process exited')
 
     def submit_event(self, event, monotonic):
         key = (event.get('namespace'), event.get('name'))
