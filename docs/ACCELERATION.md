@@ -292,9 +292,10 @@ The derived view is for analysis; use raw physical CSVs for a new tracer input.
 
 Run these steps yourself on the target machine, using the same trace, trace
 slice, machine capacity, configuration, static/dynamic mode and KWOK version for
-all factors. Pin/verify the installed KWOK version: setup fetching latest must
-not silently change the controller between experiments. R and the packages used
-by the existing scripts are external prerequisites.
+all factors. Setup installs the KWOK release pinned in
+`kwok-karpenter-install/install-kwok.sh`, the one the usage expressions were
+validated with; verify the controller image after recreating a cluster. R and
+the packages used by the existing scripts are external prerequisites.
 
 1. Run without HPA/Karpenter, choosing distinct output directories:
 

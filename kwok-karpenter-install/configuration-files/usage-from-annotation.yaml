@@ -2,6 +2,27 @@
 # emulated pod's usage into its annotations; KWOK reads them here. KWOK lists
 # and converts every ClusterResourceUsage on each usage lookup, so one object
 # per pod made each scrape quadratic in the number of pods.
+#
+# Annotations of a pod:
+#   klue.io/usage-container       container that reports usage; others report 0
+#   klue.io/usage-cpu, -memory    static usage
+# Optional usage series, one value per trace step:
+#   klue.io/usage-origin          unix seconds (decimal) of trace time 0
+#   klue.io/usage-factor          speed factor (decimal)
+#   klue.io/usage-step            trace seconds per step (integer)
+#   klue.io/usage-cpu-<T>         usage of the step at trace time T, an integer
+#   klue.io/usage-memory-<T>      multiple of the step without leading zeros
+#
+# Each scrape takes T = floor((now - origin) * factor / step) * step. Before the
+# origin, when a clock key is missing, or when the key of step T is missing
+# (for example after the series ends), the static keys apply; a series stores
+# its last step there. Without the container key, usage is 0.
+#
+# Standard CEL has no local variables. The step key goes through a one-element
+# list and the standard map() macro, so it is computed from a single Now(); two
+# reads of the clock could pick different steps at a step boundary. A failed
+# evaluation makes KWOK report 0, hence every key is tested with `in`.
+# Validated with KWOK v0.8.0, the version kwok-karpenter-install/install-kwok.sh pins.
 # Keep the annotation keys in sync with src/util/k8s_objects/pod_usage_annotations.py.
 kind: ClusterResourceUsage
 apiVersion: kwok.x-k8s.io/v1alpha1
@@ -12,13 +33,25 @@ spec:
   - usage:
       cpu:
         expression: |
-          "klue.io/usage-container" in pod.metadata.annotations
-          && pod.metadata.annotations["klue.io/usage-container"] == container.name
-          ? Quantity(pod.metadata.annotations["klue.io/usage-cpu"])
-          : Quantity("0")
+          !("klue.io/usage-container" in pod.metadata.annotations)
+          || pod.metadata.annotations["klue.io/usage-container"] != container.name
+          ? Quantity("0")
+          : "klue.io/usage-origin" in pod.metadata.annotations
+            && "klue.io/usage-factor" in pod.metadata.annotations
+            && "klue.io/usage-step" in pod.metadata.annotations
+            && UnixSecond(Now()) >= double(pod.metadata.annotations["klue.io/usage-origin"])
+          ? Quantity(["klue.io/usage-cpu-" + string(int((UnixSecond(Now()) - double(pod.metadata.annotations["klue.io/usage-origin"])) * double(pod.metadata.annotations["klue.io/usage-factor"]) / double(pod.metadata.annotations["klue.io/usage-step"])) * int(pod.metadata.annotations["klue.io/usage-step"]))]
+              .map(k, k in pod.metadata.annotations ? pod.metadata.annotations[k] : pod.metadata.annotations["klue.io/usage-cpu"])[0])
+          : Quantity(pod.metadata.annotations["klue.io/usage-cpu"])
       memory:
         expression: |
-          "klue.io/usage-container" in pod.metadata.annotations
-          && pod.metadata.annotations["klue.io/usage-container"] == container.name
-          ? Quantity(pod.metadata.annotations["klue.io/usage-memory"])
-          : Quantity("0")
+          !("klue.io/usage-container" in pod.metadata.annotations)
+          || pod.metadata.annotations["klue.io/usage-container"] != container.name
+          ? Quantity("0")
+          : "klue.io/usage-origin" in pod.metadata.annotations
+            && "klue.io/usage-factor" in pod.metadata.annotations
+            && "klue.io/usage-step" in pod.metadata.annotations
+            && UnixSecond(Now()) >= double(pod.metadata.annotations["klue.io/usage-origin"])
+          ? Quantity(["klue.io/usage-memory-" + string(int((UnixSecond(Now()) - double(pod.metadata.annotations["klue.io/usage-origin"])) * double(pod.metadata.annotations["klue.io/usage-factor"]) / double(pod.metadata.annotations["klue.io/usage-step"])) * int(pod.metadata.annotations["klue.io/usage-step"]))]
+              .map(k, k in pod.metadata.annotations ? pod.metadata.annotations[k] : pod.metadata.annotations["klue.io/usage-memory"])[0])
+          : Quantity(pod.metadata.annotations["klue.io/usage-memory"])

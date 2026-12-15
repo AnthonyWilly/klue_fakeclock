@@ -8,13 +8,14 @@ fi
 
 # KWOK repository
 KWOK_REPO=kubernetes-sigs/kwok
-# Get latest
-KWOK_LATEST_RELEASE=$(curl "https://api.github.com/repos/${KWOK_REPO}/releases/latest" | jq -r '.tag_name')
+# Pinned: the usage expressions in configuration-files/usage-from-annotation.yaml
+# were validated against this release's CEL functions (Now, UnixSecond, Quantity).
+KWOK_RELEASE=v0.8.0
 
-kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_LATEST_RELEASE}/kwok.yaml"
+kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_RELEASE}/kwok.yaml"
 
-kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_LATEST_RELEASE}/stage-fast.yaml"
-kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_LATEST_RELEASE}/metrics-usage.yaml"
+kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_RELEASE}/stage-fast.yaml"
+kubectl apply -f "https://github.com/${KWOK_REPO}/releases/download/${KWOK_RELEASE}/metrics-usage.yaml"
 
 # Setup Metrics Server and Usage Metric
 
