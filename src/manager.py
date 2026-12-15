@@ -240,6 +240,21 @@ class Manager:
                 component='collector', stage='collection',
                 series=gaps['series'], worst=gaps['worst'][:3])
 
+    def record_stale_points(self, final):
+        """Expose grid points omitted for lack of a valid scrape; Prometheus cannot backfill them."""
+        stale = self.collector.stale_summary(self.clock.origin_unix, self.speed_factor)
+        if not isinstance(stale, dict):
+            return
+        self.collection_diagnostics['stale_points'] = stale
+        if final and (stale['missing_points'] or stale['missing_instants']):
+            # The data is understated at these instants even though collection completed.
+            self.report.issue(
+                f"{stale['missing_points']} series points at {stale['instants']} grid instants had no "
+                f"valid scrape and were omitted; {stale['missing_instants']} instants lack a required metric",
+                component='collector', stage='collection', series=stale['series'],
+                by_metric=stale['by_metric'], missing_instants_by_metric=stale['missing_instants_by_metric'],
+                worst=stale['worst'][:3])
+
     def snapshot(self, final=True):
         progress, lag = {}, {}
         for name, manager in (('infrastructure', self.infrastructure_manager),
@@ -302,6 +317,7 @@ class Manager:
             self.report.timing(progress_logical=max(
                 progress[name]['final_timestamp'] or 0 for name in ('infrastructure', 'workload')))
         self.record_sample_gaps(final)
+        self.record_stale_points(final)
         self.report.update(progress=progress, lag=lag, collection=self.collection_diagnostics,
                            observability=self.observability)
         for error in self.collection_diagnostics['errors'] if final else ():

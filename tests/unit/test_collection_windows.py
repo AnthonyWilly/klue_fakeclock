@@ -83,29 +83,19 @@ def test_multiple_batches_failure_retry_and_tail_have_no_gaps(tmp_path):
     assert len(windows) == 4
 
 
-@pytest.mark.parametrize('failure', ['missing', 'incomplete', 'prometheus', 'json', 'http', 'transport'])
+@pytest.mark.parametrize('failure', ['prometheus', 'json', 'http', 'transport'])
 def test_errors_are_exposed_without_committing_batch(tmp_path, monkeypatch, failure):
     collector = make_collector(tmp_path)
-    fake_queries(collector)
-    original = collector.request_metrics.side_effect
-    if failure in ('missing', 'incomplete'):
-        def query(metric, begin, end):
-            if metric == 'kube_pod_owner':
-                return [] if failure == 'missing' else samples(metric, [begin])
-            return original(metric, begin, end)
-        collector.request_metrics.side_effect = query
-    else:
-        del collector.request_metrics
-        response = Mock()
-        response.json.return_value = {'status': 'error', 'error': 'bad query'}
-        if failure == 'json':
-            response.json.side_effect = ValueError('invalid JSON')
-        if failure == 'http':
-            response.raise_for_status.side_effect = requests.HTTPError('503')
-        get = Mock(return_value=response)
-        if failure == 'transport':
-            get.side_effect = requests.ConnectionError('disconnected')
-        monkeypatch.setattr('collector.requests.get', get)
+    response = Mock()
+    response.json.return_value = {'status': 'error', 'error': 'bad query'}
+    if failure == 'json':
+        response.json.side_effect = ValueError('invalid JSON')
+    if failure == 'http':
+        response.raise_for_status.side_effect = requests.HTTPError('503')
+    get = Mock(return_value=response)
+    if failure == 'transport':
+        get.side_effect = requests.ConnectionError('disconnected')
+    monkeypatch.setattr('collector.requests.get', get)
     with pytest.raises(CollectionError):
         collector.collect(1000.125, 1006.125, tmp_path / 'csv')
     assert len(collector.errors) == 1
@@ -213,9 +203,14 @@ def test_lookback_cannot_hide_old_scrapes(tmp_path):
                 series['values'] = [[ts, str(ts - 31)] for ts, _ in series['values']]
         return result
     collector.request_metrics.side_effect = old
-    with pytest.raises(CollectionError, match='stale scrape'):
-        collector.collect(1000.125, 1006.125, tmp_path / 'csv')
-    assert not (tmp_path / 'csv').exists()
+    collector.collect(1000.125, 1006.125, tmp_path / 'csv')
+    # The lookback value is never written; the stale points are reported.
+    assert not (tmp_path / 'csv' / 'container_cpu_usage_seconds_total.csv').exists()
+    assert (tmp_path / 'csv' / 'kube_pod_owner.csv').exists()
+    summary = collector.stale_summary()
+    assert summary['by_metric'] == {'container_cpu_usage_seconds_total': 2}
+    assert summary['missing_instants'] == 2
+    assert summary['missing_instants_by_metric'] == {'container_cpu_usage_seconds_total': 2}
 
 
 def test_readiness_cannot_accept_missing_or_old_mandatory_metrics(tmp_path):

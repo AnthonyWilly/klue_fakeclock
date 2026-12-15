@@ -39,7 +39,7 @@ class CollectionCursor:
     def timestamp(self, index):
         return float(self.origin + index * self.step)
 
-    def window(self, confirmed_end, max_points=1000):
+    def window(self, confirmed_end, max_points=100):
         last = int(((Decimal(str(confirmed_end)) - self.origin) / self.step).to_integral_value(rounding=ROUND_FLOOR))
         last = min(last, self.next_index + max_points - 1)
         if last < self.next_index:
@@ -80,6 +80,16 @@ class Collector:
         self._gap_points = 0
         self._gap_series = set()
         self._gap_instants = collections.Counter()
+        # Grid points without a valid scrape (stale or absent) are omitted and
+        # reported instead of blocking collection; see omit_stale_samples.
+        self._stale_points = 0
+        self._stale_series = set()
+        self._stale_instants = collections.Counter()
+        self._stale_by_metric = collections.Counter()
+        self._missing_instants = {}
+        self._missing_by_metric = collections.Counter()
+        # Instants already counted; a re-collected window never counts twice.
+        self._stale_counted_through = -math.inf
 
     def log(self, message):
         print(f"[COLLECTOR] {message}")
@@ -114,10 +124,18 @@ class Collector:
         return data['result']
 
     @staticmethod
-    def require_metrics(available):
-        missing = REQUIRED_METRICS - available
-        if missing or not (MEMORY_METRICS & available):
-            raise CollectionError(f'required metrics absent: {sorted(missing)}; memory available: {sorted(MEMORY_METRICS & available)}')
+    def missing_metrics(available):
+        """Required metrics absent from `available`; the memory alternatives count as one."""
+        missing = sorted(REQUIRED_METRICS - available)
+        if not (MEMORY_METRICS & available):
+            missing.append('|'.join(sorted(MEMORY_METRICS)))
+        return missing
+
+    @classmethod
+    def require_metrics(cls, available):
+        if cls.missing_metrics(available):
+            raise CollectionError(f'required metrics absent: {sorted(REQUIRED_METRICS - available)}; '
+                                  f'memory available: {sorted(MEMORY_METRICS & available)}')
 
     def targets(self, intervals, nodes=(), allow_empty_kwok=False, monotonic=time.monotonic):
         """Inspect loaded target configuration and completed scrapes, not applied manifests."""
@@ -223,10 +241,16 @@ class Collector:
             raise CollectionError(f'ambiguous scrape origin {origin}: {sorted(policies)}')
         return origin, next(iter(policies))
 
+    @staticmethod
+    def is_stale(policy, timestamp, source):
+        """A grid point is stale when its source scrape is absent or older than interval + timeout."""
+        interval, timeout = policy
+        return source is None or not math.isfinite(source) or timestamp - source > interval + timeout + .001
+
     def validate_source_age(self, metric, origin, policy, timestamp, source):
         interval, timeout = policy
         max_age = interval + timeout
-        if source is None or not math.isfinite(source) or timestamp - source > max_age + .001:
+        if self.is_stale(policy, timestamp, source):
             raise CollectionError(f'{metric}: missing or stale scrape at {timestamp}; '
                                   f'origin={origin}, max_age={max_age}s')
 
@@ -268,23 +292,44 @@ class Collector:
         finally:
             self.request_deadline = previous_deadline
 
-    def validate_source_samples(self, metric, results, start, end):
-        """PromQL lookback must not hide a scrape outage behind repeated values."""
+    def omit_stale_samples(self, metric, results, start, end):
+        """Drop grid points whose source scrape is absent or stale; return (kept, omitted).
+
+        PromQL lookback would otherwise hide a scrape outage behind a repeated
+        old value, so such a point is never written. Omitting it right away is
+        safe: collection only reaches min(end, watermark), and the watermark is
+        the oldest lastScrape of the active, healthy KWOK and KSM targets. Every
+        target has therefore scraped again after any instant in the window, and
+        a scrape that was late or failed before it will never reach Prometheus,
+        which does not backfill. Retrying would only stall the cursor.
+
+        Unresolved, ambiguous or invalid scrape origins are still errors.
+        `omitted` holds (metric, series key, timestamp); a series left with no
+        point is dropped from the batch.
+        """
         if not results:
-            return
+            return results, []
         sources = self.request_metrics(f'timestamp({metric})', start, end)
         observed = {}
         for series in sources:
             labels = tuple(sorted((key, value) for key, value in series['metric'].items() if key != '__name__'))
             for timestamp, source_timestamp in series['values']:
                 observed[(labels, round(float(timestamp), 3))] = float(source_timestamp)
+        kept, omitted = [], []
         for series in results:
             # Resolve once per series, not once per grid point.
-            origin, policy = self.source_policy(series['metric'])
+            _, policy = self.source_policy(series['metric'])
             labels = tuple(sorted((key, value) for key, value in series['metric'].items() if key != '__name__'))
-            for timestamp, _ in series['values']:
+            values = []
+            for timestamp, value in series['values']:
                 source = observed.get((labels, round(float(timestamp), 3)))
-                self.validate_source_age(metric, origin, policy, float(timestamp), source)
+                if self.is_stale(policy, float(timestamp), source):
+                    omitted.append((metric, tuple(sorted(series['metric'].items())), round(float(timestamp), 3)))
+                else:
+                    values.append([timestamp, value])
+            if values:
+                kept.append(dict(series, values=values))
+        return kept, omitted
 
     def _write(self, output_dir, metric, results):
         if not results:
@@ -324,12 +369,22 @@ class Collector:
         self._last_written = committed
 
     def collect(self, start_time, end_time, output_dir):
-        """Commit a batch only after all queries and mandatory grid checks succeed."""
+        """Commit a batch only after all queries and source checks succeed.
+
+        Points without a valid scrape are omitted, and instants left without a
+        required metric are recorded, not retried (see omit_stale_samples).
+        Only the missing metric is lost at such an instant; the others,
+        including KWOK usage, are written.
+        """
         try:
             batches = {metric: self.request_metrics(metric, start_time, end_time) for metric in self.read_metrics()}
             for metric, results in batches.items():
                 if not results and metric not in REQUIRED_METRICS | MEMORY_METRICS:
                     self.warnings.add(f'optional metric absent: {metric}')
+            omitted = []
+            for metric in batches:
+                batches[metric], dropped = self.omit_stale_samples(metric, batches[metric], start_time, end_time)
+                omitted.extend(dropped)
             cursor = CollectionCursor(start_time, self.step)
             window = cursor.window(end_time, max_points=11000)
             expected = {round(cursor.timestamp(index), 3) for index in range(window[2] + 1)}
@@ -340,10 +395,8 @@ class Collector:
                         timestamp = round(float(timestamp), 3)
                         if timestamp in available_by_time:
                             available_by_time[timestamp].add(metric)
-            for available in available_by_time.values():
-                self.require_metrics(available)
-            for metric, results in batches.items():
-                self.validate_source_samples(metric, results, start_time, end_time)
+            missing = {timestamp: names for timestamp, available in available_by_time.items()
+                       if (names := self.missing_metrics(available))}
             gaps = self.find_sample_gaps(batches)
             os.makedirs(output_dir, exist_ok=True)
             for metric, results in batches.items():
@@ -353,6 +406,7 @@ class Collector:
                 self._gap_points += 1
                 self._gap_series.add(key)
                 self._gap_instants[timestamp] += 1
+            self._count_stale(omitted, missing)
             self.collect_scrape_health(start_time, end_time, output_dir)
         except (CollectionError, KeyError, TypeError, ValueError, OSError) as error:
             self.errors.append(dict(start=start_time, end=end_time, error=str(error)))
@@ -380,8 +434,53 @@ class Collector:
                     gaps.extend((key, round(before + index * self.step, 3)) for index in range(1, missing + 1))
         return gaps
 
+    def _count_stale(self, omitted, missing):
+        """Count a written batch's omissions, skipping instants a previous batch counted."""
+        through = self._stale_counted_through
+        for metric, key, timestamp in omitted:
+            if timestamp <= through:
+                continue
+            self._stale_points += 1
+            self._stale_series.add((metric, key))
+            self._stale_instants[timestamp] += 1
+            self._stale_by_metric[metric] += 1
+        for timestamp, names in missing.items():
+            if timestamp <= through:
+                continue
+            self._missing_instants[timestamp] = names
+            self._missing_by_metric.update(names)
+        self._stale_counted_through = max([through] + [t for _, _, t in omitted] + list(missing))
+
+    def stale_summary(self, origin_unix=None, speed_factor=1, worst=10):
+        """Compact report of grid points omitted for lack of a valid scrape, for run.json.
+
+        `missing_points` counts series points dropped as stale or absent at
+        their source; `missing_instants` counts instants left without a
+        required metric after that omission. An omitted KWOK usage point is
+        also a hole in its series, so it is counted again in sample_gaps.
+        """
+        def logical(item):
+            if origin_unix is not None:
+                item['logical'] = round((item['timestamp'] - origin_unix) * speed_factor, 3)
+            return item
+        instants = set(self._stale_instants) | set(self._missing_instants)
+        ranked = sorted(instants, key=lambda t: (-self._stale_instants.get(t, 0),
+                                                  -len(self._missing_instants.get(t, ())), t))[:worst]
+        return dict(missing_points=self._stale_points, series=len(self._stale_series),
+                    instants=len(self._stale_instants),
+                    missing_instants=len(self._missing_instants),
+                    missing_instants_by_metric=dict(sorted(self._missing_by_metric.items())),
+                    by_metric=dict(sorted(self._stale_by_metric.items())),
+                    worst=[logical(dict(timestamp=t, points=self._stale_instants.get(t, 0),
+                                        missing_metrics=self._missing_instants.get(t, [])))
+                           for t in ranked])
+
     def gap_summary(self, origin_unix=None, speed_factor=1, worst=10):
-        """Compact report of missing KWOK usage points for run.json."""
+        """Compact report of missing KWOK usage points for run.json.
+
+        Holes left by stale KWOK usage points omitted at collection are
+        counted here too, and also in stale_summary.
+        """
         def instant(timestamp, series):
             item = dict(timestamp=timestamp, series=series)
             if origin_unix is not None:
