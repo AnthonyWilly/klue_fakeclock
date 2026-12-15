@@ -18,6 +18,8 @@ from pods_mapping import PodsMapping
 from collector import Collector, CollectionCursor, CollectionError
 from sampling import SamplingIntervals, configure_ksm
 from kwok_config import read_workers, WORKERS
+import hpa_timing
+from kubernetes.client.rest import ApiException
 import yaml
 from workload.manager import WorkloadManager
 from replay_coordinator import ReplayCoordinator
@@ -56,6 +58,7 @@ class Manager:
         self.collection_error = None
         self.collection_diagnostics = dict(complete=False, errors=[], error_count=0, requested_intervals=self.intervals.snapshot())
         self.observability = {}
+        self.hpa = hpa
         self.infrastructure = infrastructure
         self.workload = workload
 
@@ -63,6 +66,9 @@ class Manager:
             infrastructure=infrastructure, workload=workload, speed_factor=self.speed_factor,
             requested_intervals=self.intervals.snapshot(), requested_workers=self.workers_override,
             setup_concurrency=setup_workers(self.speed_factor), bind_concurrency=setup_workers(self.speed_factor)))
+        if hpa:
+            self.report.update(configuration=dict(self.report.data['configuration'],
+                hpa_timing=hpa_timing.summary(self.speed_factor)))
         for name in ('infrastructure_description.json', 'workload_description.json'):
             self.report.trace(Path(data_path) / name, 'replay')
         self.infrastructure_manager = InfrastructureManager(f"{data_path}/infrastructure_description.json", karpenter, infrastructure, speed_factor=self.speed_factor)
@@ -145,12 +151,66 @@ class Manager:
             raise ValueError('installed KWOK worker configuration does not match requested overrides; run setup first')
         deployment = api.apps_v1.read_namespaced_deployment('kwok-controller', 'kube-system')
         images = {container.name: container.image for container in deployment.spec.template.spec.containers}
-        self.observability = dict(workers=workers, images=images,
+        timing = self.observe_hpa_timing(api)
+        self.observability = dict(workers=workers, images=images, hpa_timing=timing,
             kwok_config_api_version=next(doc['apiVersion'] for doc in documents if doc.get('kind') == 'KwokConfiguration'),
             requested_intervals=self.intervals.snapshot(),
             effective_intervals={**self.collector.wait_ready(self.intervals, self.initial_nodes),
                 'query': self.collector.step,
                 'reconcile': self.workload_manager.usage_manager.reconcile_interval_seconds})
+
+    def observe_hpa_timing(self, api):
+        """Record the HPA clocks in effect; require the scaled values with HPA.
+
+        Without HPA they only matter when a reused cluster kept scaled values.
+        """
+        hpa = getattr(self, 'hpa', False)
+        expected_factor = self.speed_factor if hpa else 1
+        pods = api.v1.list_namespaced_pod(
+            'kube-system', label_selector='component=kube-controller-manager').items
+        flags = None
+        for pod in pods:
+            for container in pod.spec.containers:
+                if container.name == hpa_timing.CONTROLLER_CONTAINER:
+                    flags = hpa_timing.extract_flags(list(container.command or []) + list(container.args or []))
+        try:
+            server = api.apps_v1.read_namespaced_deployment('metrics-server', 'kube-system')
+        except ApiException as error:
+            if error.status != 404:
+                raise
+            server = None
+        resolution = rollout_complete = None
+        if server is not None:
+            for container in server.spec.template.spec.containers:
+                if container.name == hpa_timing.METRICS_SERVER_CONTAINER:
+                    resolution = hpa_timing.extract_flags(
+                        list(container.args or []), (hpa_timing.METRIC_RESOLUTION,)).get(hpa_timing.METRIC_RESOLUTION)
+            status = server.status
+            rollout_complete = bool(status is not None and status.observed_generation == server.metadata.generation
+                                    and status.updated_replicas == status.replicas == status.available_replicas)
+        problems = []
+        if flags is None:
+            problems.append('kube-controller-manager pod not found')
+        else:
+            for flag, values in hpa_timing.controller_mismatches(flags, expected_factor).items():
+                problems.append(f"{flag}: expected {values['expected'] or 'default'}, observed {values['observed'] or 'default'}")
+        if server is None:
+            problems.append('metrics-server deployment not found')
+        elif not hpa_timing.resolution_matches(resolution, expected_factor):
+            problems.append(f'{hpa_timing.METRIC_RESOLUTION}: expected '
+                            f'{hpa_timing.metrics_resolution(expected_factor)}, observed {resolution or "default"}')
+        if hpa and server is not None and not rollout_complete:
+            problems.append('metrics-server rollout is not complete')
+        timing = dict(controller_flags=flags, metrics_resolution=resolution,
+                      metrics_server_rollout_complete=rollout_complete, mismatches=problems)
+        if problems and hpa:
+            raise ValueError(f"HPA timing does not match speed factor {self.speed_factor}: "
+                             f"{'; '.join(problems)}; run setup first")
+        if problems:
+            self.report.issue('HPA timing could not be confirmed as the defaults '
+                              '(missing component, or values kept by a reused cluster): ' + '; '.join(problems),
+                              warning=True, component='hpa_timing', stage='preparation')
+        return timing
 
     def scrape_watermark(self):
         """Require live targets except for nodes removed by completed replay actions."""

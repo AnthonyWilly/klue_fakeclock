@@ -108,10 +108,122 @@ def test_watch_relist_410_retains_scaled_interval(monkeypatch):
         assert body['spec']['endpoints'][0]['interval'] == '7500ms'
 
 
+def controller_pod(arguments):
+    return NS(spec=NS(containers=[NS(name='kube-controller-manager', args=None,
+                                     command=['kube-controller-manager', '--leader-elect=true', *arguments])]))
+
+
+def metrics_server(resolution, complete=True):
+    return NS(metadata=NS(generation=3),
+              spec=NS(template=NS(spec=NS(containers=[NS(name='metrics-server', args=[
+                  '--cert-dir=/tmp', f'--metric-resolution={resolution}'])]))),
+              status=NS(observed_generation=3 if complete else 2, replicas=1,
+                        updated_replicas=1, available_replicas=1))
+
+
+def observability_manager(factor=2, hpa=False, controller_arguments=(), resolution='60s', complete=True):
+    import yaml
+    from manager import Manager
+    manager = Manager.__new__(Manager)
+    manager.speed_factor = factor
+    manager.hpa = hpa
+    manager.report = Mock()
+    manager.intervals = SamplingIntervals(factor)
+    manager.workers_override = {}
+    manager.service_monitor_manager = Mock()
+    manager.service_monitor_manager.prepare.return_value = ['n']
+    api = manager.service_monitor_manager.k8s_api
+    api.get_namespaced_custom_object.return_value = {'spec': {'endpoints': [dict(port='https-main')]}}
+    api.v1.read_namespaced_config_map.return_value = NS(data={'kwok.yaml': yaml.safe_dump(dict(
+        apiVersion='config.kwok.x-k8s.io/v1alpha1', kind='KwokConfiguration', options={}))})
+    api.v1.list_namespaced_pod.return_value = NS(items=[controller_pod(controller_arguments)])
+    kwok = NS(spec=NS(template=NS(spec=NS(containers=[NS(name='kwok-controller', image='kwok:v0.8.0')]))))
+    deployments = {'kwok-controller': kwok, 'metrics-server': metrics_server(resolution, complete)}
+    api.apps_v1.read_namespaced_deployment.side_effect = lambda name, namespace: deployments[name]
+    manager.workload_manager = Mock()
+    manager.workload_manager.usage_manager.reconcile_interval_seconds = 2.5
+    manager.collector = Mock()
+    manager.collector.step = 15
+    manager.collector.wait_ready.return_value = {}
+    return manager
+
+
+def scaled_arguments(factor):
+    import hpa_timing
+    return [f'{flag}={value}' for flag, value in hpa_timing.controller_flags(factor).items()]
+
+
+def test_observability_records_matching_accelerated_hpa_timing():
+    manager = observability_manager(hpa=True, controller_arguments=scaled_arguments(2), resolution='30s')
+    manager.prepare_observability()
+    timing = manager.observability['hpa_timing']
+    assert timing['controller_flags']['--horizontal-pod-autoscaler-sync-period'] == '7500ms'
+    assert timing['metrics_resolution'] == '30s'
+    assert timing['metrics_server_rollout_complete'] is True
+    assert timing['mismatches'] == []
+    manager.report.issue.assert_not_called()
+    manager.service_monitor_manager.k8s_api.v1.list_namespaced_pod.assert_called_once_with(
+        'kube-system', label_selector='component=kube-controller-manager')
+
+
+@pytest.mark.parametrize('kwargs,message', [
+    (dict(controller_arguments=(), resolution='30s'), 'sync-period'),
+    (dict(controller_arguments=scaled_arguments(2), resolution='60s'), 'metric-resolution'),
+    (dict(controller_arguments=scaled_arguments(2), resolution='30s', complete=False), 'rollout'),
+])
+def test_observability_rejects_divergent_accelerated_hpa_timing(kwargs, message):
+    manager = observability_manager(hpa=True, **kwargs)
+    with pytest.raises(ValueError, match=f'{message}.*run setup first'):
+        manager.prepare_observability()
+    manager.collector.wait_ready.assert_not_called()
+
+
+def test_observability_rejects_missing_controller_with_hpa():
+    manager = observability_manager(hpa=True, controller_arguments=scaled_arguments(2), resolution='30s')
+    manager.service_monitor_manager.k8s_api.v1.list_namespaced_pod.return_value = NS(items=[])
+    with pytest.raises(ValueError, match='pod not found'):
+        manager.prepare_observability()
+
+
+def test_observability_warns_when_cluster_keeps_accelerated_hpa_timing_without_hpa():
+    manager = observability_manager(hpa=False, controller_arguments=scaled_arguments(2), resolution='30s')
+    manager.prepare_observability()
+    timing = manager.observability['hpa_timing']
+    assert timing['controller_flags']['--kube-api-qps'] == '40'
+    assert len(timing['mismatches']) == 8
+    manager.report.issue.assert_called_once()
+    assert manager.report.issue.call_args.kwargs['warning'] is True
+    assert 'reused cluster' in manager.report.issue.call_args.args[0]
+
+
+def test_observability_records_missing_metrics_server_without_hpa():
+    from kubernetes.client.rest import ApiException
+    manager = observability_manager()
+    api = manager.service_monitor_manager.k8s_api
+    kwok = api.apps_v1.read_namespaced_deployment('kwok-controller', 'kube-system')
+    def read(name, namespace):
+        if name == 'metrics-server':
+            raise ApiException(status=404)
+        return kwok
+    api.apps_v1.read_namespaced_deployment.side_effect = read
+    manager.prepare_observability()
+    assert manager.observability['hpa_timing']['metrics_resolution'] is None
+    assert manager.report.issue.call_args.kwargs['warning'] is True
+
+
+def test_observability_defaults_do_not_warn_without_hpa():
+    manager = observability_manager(factor=2, hpa=False)
+    manager.prepare_observability()
+    assert manager.observability['hpa_timing']['mismatches'] == []
+    manager.report.issue.assert_not_called()
+
+
 def test_observability_overlay_readiness_and_effective_capacity_before_origin():
     import yaml
     from manager import Manager
     manager = Manager.__new__(Manager)
+    manager.speed_factor = 2
+    manager.report = Mock()
     manager.intervals = SamplingIntervals(2)
     manager.workers_override = {'podPlayStageParallelism': 8}
     manager.service_monitor_manager = Mock()
@@ -121,8 +233,11 @@ def test_observability_overlay_readiness_and_effective_capacity_before_origin():
     api.v1.read_namespaced_config_map.return_value = NS(data={'kwok.yaml': yaml.safe_dump(dict(
         apiVersion='config.kwok.x-k8s.io/v1alpha1', kind='KwokConfiguration', options=dict(
             podPlayStageParallelism=8, nodePlayStageParallelism=4, nodeLeaseParallelism=4)))})
-    api.apps_v1.read_namespaced_deployment.return_value = NS(spec=NS(template=NS(spec=NS(containers=[
+    kwok = NS(spec=NS(template=NS(spec=NS(containers=[
         NS(name='kwok-controller', image='registry.k8s.io/kwok/kwok:v0.8.0')]))))
+    deployments = {'kwok-controller': kwok, 'metrics-server': metrics_server('60s')}
+    api.apps_v1.read_namespaced_deployment.side_effect = lambda name, namespace: deployments[name]
+    api.v1.list_namespaced_pod.return_value = NS(items=[controller_pod([])])
     manager.workload_manager = Mock()
     manager.workload_manager.usage_manager.reconcile_interval_seconds = 2.5
     manager.collector = Mock()
