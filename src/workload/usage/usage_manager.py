@@ -6,6 +6,8 @@ import time
 import math
 from contextlib import nullcontext
 import threading
+import json
+from types import SimpleNamespace
 
 from kubernetes.client.rest import ApiException
 from util.k8s_api.k8s_api import K8SAPI
@@ -13,6 +15,7 @@ from util.k8s_objects import pod_usage_annotations
 from workload.usage.event_dispatcher import EventDispatcher, FairExecutor
 from workload.usage.resource_cache import ResourceCache, is_live_pod, pod_limits
 from workload.usage.usage_assignment import UsageAssignmentEngine
+from workload.usage.usage_timeline import convert_usage, usage_action_map
 from workload.usage.usage_tracking import (APPLIED, CANCELLED, EMPTY, FAILED, TARGET_ABSENT,
                                           ReplayFidelityError)
 
@@ -42,6 +45,39 @@ def usage_event_workers(speed_factor, setup_concurrency):
     if speed_factor <= 1:
         return setup_concurrency
     return max(setup_concurrency, usage_api_concurrency(speed_factor))
+
+
+def series_stats(step=None, reason=None):
+    """Usage series counters published in ``progress.usage.series``.
+
+    ``writes`` and ``steps_written`` count series patches the API server
+    accepted and the steps they carried; ``max_steps`` and
+    ``max_patch_bytes`` are the largest of them. ``projections`` counts each
+    new projection by reason: the first of a workload, a ``topology`` change
+    (pods, UIDs or limits) or a ``divergence`` of the real resolution from the
+    projected value or mapping. An event is ``covered`` when its step was
+    already projected and no pod needed a write. ``early_writes`` counts
+    series accepted before the scheduled time of their first step; until that
+    time KWOK reports, for those pods, the step key left by an earlier series
+    or else the static value, which holds the last step of the trace.
+    """
+    return dict(enabled=step is not None, step=step, reason=reason, writes=0, steps_written=0,
+                max_steps=0, max_patch_bytes=0,
+                projections=dict(first=0, topology=0, divergence=0),
+                covered_events=0, early_writes=0)
+
+
+def format_usage(usage):
+    """Annotation quantities of one assigned usage.
+
+    Static quantities keep the shared CEL expression free of arithmetic.
+    """
+    return f'{int(round(usage["cpu"] * 1_000_000))}u', str(int(round(usage["memory"])))
+
+
+# The event is one of several actions of its workload at the same trace
+# step; only the last one decides the usage of that step.
+INTERMEDIATE = 'intermediate'
 
 
 class ParentExited(Exception):
@@ -80,6 +116,14 @@ class UsageManager(multiprocessing.Process):
     with the same UID, already holds the exact usage this manager wrote, and a
     clear for a pod the cache no longer has in the incarnation this manager
     wrote. Both are counted as skipped.
+
+    Above 1x, with ``usage_timeline`` and ``usage_step``, a replay event
+    writes on each pod its usage series from the event's step to the last
+    step of the trace (``usage_series``), and KWOK picks the current step by
+    its clock. The series of a workload is projected again only when its
+    topology changes or the real resolution diverges from the projection;
+    otherwise only pods whose written series differs are patched. Events
+    without replay timing, such as the setup ones, keep static usage.
     """
 
     TIME_OUT = 200
@@ -99,8 +143,13 @@ class UsageManager(multiprocessing.Process):
     PARENT_CHECK_INTERVAL = 1
 
     def __init__(self, queue, reconcile_interval_seconds=RECONCILE_INTERVAL_SECONDS, status_queue=None,
-                 event_workers=1, api_concurrency=API_CONCURRENCY):
+                 event_workers=1, api_concurrency=API_CONCURRENCY, usage_timeline=None, usage_step=None,
+                 series_reason=None):
         super().__init__()
+        if (usage_timeline is None) != (usage_step is None):
+            raise ValueError("a usage timeline needs its step, and a step its timeline")
+        if usage_step is not None and (not isinstance(usage_step, int) or usage_step <= 0):
+            raise ValueError("usage step must be a positive integer")
         if not math.isfinite(reconcile_interval_seconds) or reconcile_interval_seconds <= 0:
             raise ValueError("reconciliation interval must be positive and finite")
         if event_workers < 1:
@@ -140,6 +189,28 @@ class UsageManager(multiprocessing.Process):
         # (namespace, workload_name) -> cache signature committed with the
         # last successful assignment.
         self.last_signatures = {}
+
+        # Usage series: (namespace, workload_name) -> ((timestamp, (action, ...)), ...)
+        # as built by usage_timeline.build_usage_timeline; None keeps static usage.
+        self.usage_timeline = usage_timeline
+        self.usage_step = usage_step
+        self.usage_last_step = max((steps[-1][0] for steps in usage_timeline.values() if steps),
+                                   default=None) if usage_timeline else None
+        self.series = series_stats(usage_step, series_reason)
+
+        # (namespace, workload_name) -> replay timing of its last event, None
+        # for an event without one. Kept with last_usage_actions.
+        self.last_usage_timing = {}
+
+        # (namespace, workload_name) -> (trace_timestamp, events seen at it)
+        self.step_events = {}
+
+        # (namespace, workload_name) -> last projection: signature, start step,
+        # per-pod formatted values from start and per-step mapping digests.
+        self.projections = {}
+
+        # Wall clock of the KWOK usage expression; replaced in tests.
+        self.wall_time = time.time
 
         # Workloads whose reconciliation failed and must be examined again.
         self.retry_workloads = set()
@@ -409,35 +480,56 @@ class UsageManager(multiprocessing.Process):
 
         usage_action = {}
         for pod_name, usage in event.get("pods").items():
-            usage_action[(namespace, pod_name)] = {
-                "cpu": usage.get("cpu"),
-                "memory": int(usage.get("memory"))
-            }
+            cpu, memory = convert_usage(usage)
+            usage_action[(namespace, pod_name)] = {"cpu": cpu, "memory": memory}
 
+        timing = event.get('replay_timing') or None
         # Recorded when the event starts: later events of this workload are
         # still queued behind it and cannot replace the usage it applies.
         with self.state_lock:
             self.last_usage_actions[workload_key] = usage_action
+            self.last_usage_timing[workload_key] = timing
+            if timing is not None:
+                timestamp = timing.get('trace_timestamp')
+                previous = self.step_events.get(workload_key)
+                seen = previous[1] + 1 if previous is not None and previous[0] == timestamp else 1
+                self.step_events[workload_key] = (timestamp, seen)
+            else:
+                self.step_events.pop(workload_key, None)
 
         expected = event.get('expected_topology')
+        # Set by apply_series on this thread when the event needs no write.
+        self.event_scope.covered = False
         try:
-            if expected is None:
-                return self.reconcile_workload(workload_key=workload_key)
-            view = self.await_topology(workload_key, expected)
-            state = self.topology_state(view, expected)
-            if state != 'ready':
-                self.emit(kind='fidelity-warning',
-                          message=f'{namespace}/{name}: observed topology differs from trace ({state})',
-                          **self.event_context(event))
-            if view.deployment_uid is None and not view.keys:
-                self.cleanup_workload(workload_key)
-                return TARGET_ABSENT
-            return self.reconcile_workload(workload_key, view.keys, view.pods, view.signature)
+            outcome = self.reconcile_event(workload_key, expected, event)
         except Exception:
             # Periodic reconciliation retries a workload whose event failed.
             with self.state_lock:
                 self.retry_workloads.add(workload_key)
             raise
+        finally:
+            covered, self.event_scope.covered = self.event_scope.covered, False
+        if covered:
+            with self.state_lock:
+                self.series['covered_events'] += 1
+            self.emit_series()
+        return outcome
+
+    def reconcile_event(self, workload_key, expected, event):
+        """Reconcile an event's workload against the topology it expects, if any."""
+        namespace, name = workload_key
+        if expected is None:
+            return self.reconcile_workload(workload_key=workload_key)
+        view = self.await_topology(workload_key, expected)
+        state = self.topology_state(view, expected)
+        if state != 'ready':
+            self.emit(kind='fidelity-warning',
+                      message=f'{namespace}/{name}: observed topology differs from trace ({state})',
+                      **self.event_context(event))
+        if view.deployment_uid is None and not view.keys:
+            self.cleanup_workload(workload_key)
+            return TARGET_ABSENT
+        return self.reconcile_workload(workload_key, view.keys, view.pods, view.signature)
 
     # --------------------------------------------------
     # Reconciliation
@@ -563,6 +655,10 @@ class UsageManager(multiprocessing.Process):
         workload exists but has no emulated pod to receive usage, and
         TARGET_ABSENT when the deployment is gone. Removing the usage of a
         missing workload is cleanup, never an application. Errors raise.
+
+        With a usage series, an action followed by another of the same
+        workload at the same step only advances the assignment state; the
+        last action of the step writes the series.
         """
 
         namespace, name = workload_key
@@ -592,7 +688,17 @@ class UsageManager(multiprocessing.Process):
             emulated_pods=emulated_pods,
         )
 
-        self.apply_assignment(workload_key, assignment, self.pod_uids(emulated_pods_objects))
+        target = self.series_target(workload_key)
+        if target == INTERMEDIATE:
+            return APPLIED if assignment else EMPTY
+        pod_uids = self.pod_uids(emulated_pods_objects)
+        if target is None:
+            self.apply_assignment(workload_key, assignment, pod_uids)
+        else:
+            if signature is None:
+                signature = self.pods_signature(emulated_pods_objects)
+            self.apply_series(workload_key, assignment, pod_uids, target, signature,
+                              emulated_pods_limit, emulated_pods)
         # Commit the observed topology only after every mutation succeeded.
         with self.state_lock:
             self.last_emulated_pods[workload_key] = emulated_pods
@@ -631,9 +737,7 @@ class UsageManager(multiprocessing.Process):
         for pod_key, usage in assignment.items():
             pod_namespace, pod_name = pod_key
 
-            # Static quantities keep the shared CEL expression free of arithmetic.
-            cpu = f'{int(round(usage.get("cpu") * 1_000_000))}u'
-            memory = str(int(round(usage.get("memory"))))
+            cpu, memory = format_usage(usage)
 
             desired_pods.add(pod_key)
             uid = pod_uids.get(pod_key)
@@ -661,6 +765,180 @@ class UsageManager(multiprocessing.Process):
         self.clear_stale_usage(workload_key, desired_pods)
         with self.state_lock:
             self.managed_pods_by_workload[workload_key] = desired_pods
+
+    # --------------------------------------------------
+    # Usage series
+    # --------------------------------------------------
+
+    def series_target(self, workload_key):
+        """Series parameters for the last event of a workload.
+
+        Return None for static usage (no timeline, an event without replay
+        timing or a step outside the timeline), INTERMEDIATE while later
+        actions of the workload at the same step are still due, or
+        ``(step timestamp, origin_unix, speed_factor)``.
+
+        The last action of a step is recognized by counting the events of
+        that step against the timeline. If one of them never reaches this
+        process (a failed delivery or a cancellation), the step stays
+        intermediate and its series is not written; the workload's next step
+        writes again.
+        """
+        if self.usage_timeline is None:
+            return None
+        with self.state_lock:
+            timing = self.last_usage_timing.get(workload_key)
+            seen = self.step_events.get(workload_key)
+        if not timing or seen is None:
+            return None
+        timestamp = timing.get('trace_timestamp')
+        actions = self.timeline_actions(workload_key, timestamp)
+        if actions is None:
+            return None
+        if seen[1] < len(actions):
+            return INTERMEDIATE
+        return int(timestamp), timing['origin_unix'], timing['speed_factor']
+
+    def timeline_actions(self, workload_key, timestamp):
+        """Actions of a workload at one step of the timeline, or None."""
+        steps = self.usage_timeline.get(workload_key) or ()
+        low, high = 0, len(steps)
+        while low < high:
+            middle = (low + high) // 2
+            if steps[middle][0] < timestamp:
+                low = middle + 1
+            else:
+                high = middle
+        if low < len(steps) and steps[low][0] == timestamp:
+            return steps[low][1]
+        return None
+
+    @staticmethod
+    def pods_signature(pods):
+        """Topology signature of live pods when no cached view supplied one."""
+        items = pods.items if pods is not None else []
+        return None, frozenset(
+            (pod.metadata.namespace, pod.metadata.name, getattr(pod.metadata, 'uid', None),
+             tuple(sorted(pod_limits(pod).items())))
+            for pod in items if is_live_pod(pod))
+
+    def project_series(self, workload_key, start, emulated_pods_limit, emulated_pods, signature):
+        """Project a workload from ``start`` and format its per-pod series."""
+        namespace = workload_key[0]
+        actions_by_step = {
+            timestamp: [usage_action_map(namespace, action) for action in actions]
+            for timestamp, actions in self.usage_timeline.get(workload_key) or ()
+            if timestamp > start
+        }
+        series, digests = self.assignment_engine.project(
+            workload_key, start, self.usage_step, max(start, self.usage_last_step), actions_by_step,
+            emulated_pods_limit, emulated_pods)
+        values = {pod: tuple(format_usage(dict(cpu=cpu, memory=memory)) for _, cpu, memory in steps)
+                  for pod, steps in series.items()}
+        return SimpleNamespace(signature=signature, start=start, values=values, digests=digests)
+
+    def projection_reason(self, workload_key, stored, start, assignment, signature):
+        """Why the workload must be projected again from ``start``, or None."""
+        if stored is None:
+            return 'first'
+        if stored.signature != signature:
+            return 'topology'
+        index, remainder = divmod(start - stored.start, self.usage_step)
+        if remainder or index < 0 or index >= len(stored.digests):
+            return 'divergence'
+        # A projected pod missing from an assignment holds zero there.
+        zero = format_usage(dict(cpu=0, memory=0))
+        real = {pod: format_usage(usage) for pod, usage in assignment.items()}
+        projected = {pod: values[index] for pod, values in stored.values.items()}
+        real.update({pod: zero for pod in projected if pod not in real})
+        if real != projected or stored.digests[index] != self.assignment_engine.mapping_digest(workload_key):
+            return 'divergence'
+        return None
+
+    def apply_series(self, workload_key, assignment, pod_uids, target, signature, emulated_pods_limit,
+                     emulated_pods):
+        """Write the usage series of a workload from step ``target[0]``.
+
+        ``assignment`` is the real resolution of that step. The stored
+        projection is reused while the topology signature is the same and
+        the real value and mapping match the projected ones; otherwise the
+        workload is projected again from this step. A pod is skipped when
+        this manager's confirmed write, for the same UID, container, origin
+        and factor, already holds the series from this step on. Pod
+        accounting and stale clears follow ``apply_assignment``.
+        """
+        start, origin, factor = target
+        workload_name = workload_key[1]
+        with self.state_lock:
+            stored = self.projections.get(workload_key)
+        reason = self.projection_reason(workload_key, stored, start, assignment, signature)
+        if reason is not None:
+            stored = self.project_series(workload_key, start, emulated_pods_limit, emulated_pods, signature)
+            with self.state_lock:
+                self.projections[workload_key] = stored
+                self.series['projections'][reason] += 1
+        index = (start - stored.start) // self.usage_step
+        scheduled_unix = origin + start / factor
+
+        desired_pods = set()
+        pending = []
+        skipped = 0
+        for pod_key in sorted(stored.values):
+            values = stored.values[pod_key][index:]
+            desired_pods.add(pod_key)
+            uid = pod_uids.get(pod_key)
+            record = (uid, workload_name, origin, factor, start, values) if uid is not None else None
+            with self.state_lock:
+                if uid is None:
+                    self.managed_pod_uids.pop(pod_key, None)
+                else:
+                    self.managed_pod_uids[pod_key] = uid
+                if record is not None and self.series_written(pod_key, record):
+                    skipped += 1
+                    continue
+            series = {start + offset * self.usage_step: value for offset, value in enumerate(values)}
+            body = pod_usage_annotations.series_patch(container=workload_name, origin=origin, factor=factor,
+                                                      step=self.usage_step, series=series)
+            size = len(json.dumps(body, separators=(',', ':')))
+            pending.append((pod_key, body, record, scheduled_unix, len(values), size))
+
+        self.count_skipped('patch-usage', skipped)
+        try:
+            self.run_mutations(workload_key, [(self.write_series, *call) for call in pending])
+        finally:
+            if pending or reason is not None:
+                self.emit_series()
+        self.event_scope.covered = reason is None and not pending
+
+        self.clear_stale_usage(workload_key, desired_pods)
+        with self.state_lock:
+            self.managed_pods_by_workload[workload_key] = desired_pods
+
+    def series_written(self, pod_key, record):
+        """True when the confirmed write of a pod holds ``record``'s series from its start."""
+        written = self.written_usage.get(pod_key)
+        if written is None or len(written) != 6 or written[:4] != record[:4]:
+            return False
+        offset, remainder = divmod(record[4] - written[4], self.usage_step)
+        return not remainder and offset >= 0 and written[5][offset:] == record[5]
+
+    def write_series(self, pod_key, body, record, scheduled_unix, steps, size):
+        """Write one usage series and count it once accepted."""
+        if not self.write_usage(pod_key, body, record):
+            return
+        early = self.wall_time() < scheduled_unix
+        with self.state_lock:
+            series = self.series
+            series['writes'] += 1
+            series['steps_written'] += steps
+            series['max_steps'] = max(series['max_steps'], steps)
+            series['max_patch_bytes'] = max(series['max_patch_bytes'], size)
+            series['early_writes'] += int(early)
+
+    def emit_series(self):
+        with self.state_lock:
+            stats = dict(self.series, projections=dict(self.series['projections']))
+        self.emit(kind='series', stats=stats)
 
     def run_mutations(self, workload_key, calls):
         """Run usage mutations on the shared bounded writer and wait for all of them.
@@ -729,13 +1007,16 @@ class UsageManager(multiprocessing.Process):
         """Patch one pod and remember ``record`` only once the patch was accepted.
 
         The previous record is dropped before the write, so a rejected,
-        failed or interrupted write never leaves a record behind.
+        failed or interrupted write never leaves a record behind. Return True
+        when the API server accepted the patch.
         """
         with self.state_lock:
             self.written_usage.pop(pod_key, None)
-        if self.apply_usage(pod_key, body) and record is not None:
+        accepted = self.apply_usage(pod_key, body)
+        if accepted and record is not None:
             with self.state_lock:
                 self.written_usage[pod_key] = record
+        return accepted
 
     def apply_usage(self, pod_key, body):
         """
@@ -873,4 +1154,7 @@ class UsageManager(multiprocessing.Process):
             self.last_signatures.pop(workload_key, None)
             self.retry_workloads.discard(workload_key)
             self.managed_pods_by_workload.pop(workload_key, None)
+            self.last_usage_timing.pop(workload_key, None)
+            self.step_events.pop(workload_key, None)
+            self.projections.pop(workload_key, None)
         self.assignment_engine.cleanup_workload(workload_key)

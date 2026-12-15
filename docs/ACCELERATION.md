@@ -402,6 +402,40 @@ pods are still cleared. Patch responses are discarded without deserialization.
 `progress.usage.skipped` counts the writes avoided; `progress.usage.api` counts
 only requests actually sent. The value KWOK reports for each pod is unchanged.
 
+Above 1×, replay usage is written as a series instead of a static value. The
+coordinator extracts every set-usage action of the trace once, grouped by
+workload and timestamp, and hands it to the usage process at start; the step is
+the smallest difference between set-usage timestamps. A replay event of step T
+writes on each emulated pod its usage for every step from T to the last step of
+the trace, plus the clock origin and factor of the event, and KWOK picks the
+current step from its wall clock (origin + T / F). The series of a workload is
+projected with the assignment engine on a copy of its state, with the current
+pods and limits fixed and every later action resolved in trace order. It is
+projected again only when the topology signature (deployment UID, pod names,
+UIDs and limits) changes, or when the real resolution of a step differs from
+the projected value or mapping; several actions of one workload at the same
+step are all resolved, and only the last one is compared. Otherwise a pod is
+patched only when this worker's confirmed series for that UID, origin and factor
+differs from the projection from T on, so most events need no write. Setup
+events, factors up to 1× and traces whose set-usage timestamps are not multiples
+of one step keep the static path; the last case is a warning.
+
+`progress.usage.series` holds `enabled`, `step`, the `reason` when disabled,
+accepted series `writes`, `steps_written`, `max_steps`, `max_patch_bytes`,
+`projections` by reason (`first`, `topology`, `divergence`), `covered_events`
+(events that needed neither a projection nor a write) and `early_writes`
+(series accepted before the scheduled time of their first step, during which
+KWOK reports the step key left by an earlier series or else the static value,
+the last step of the trace; a warning when not zero). `lag.usage`
+keeps measuring event processing, so a covered event shows a low lag even though
+KWOK switched to its value at the scheduled time of its step. Because the value
+now follows the clock rather than the replay, `usage_topology_skew` records the
+maximum and mean workload replay lag in real seconds and in steps
+(lag × F / STEP) and the one-step limit `STEP / F`; above it, usage of later
+steps was shown on the topology of earlier steps, which is a warning. The lag is
+the start delay of each workload replay entry; the time its topology calls take
+is not included, so the skew can be slightly understated.
+
 Setup identifies fake nodes explicitly, ignoring real-node counts and rejecting
 extra fake nodes. NodeClaims resolve their destination via `status.nodeName`.
 Pod creation requires exact per-namespace/workload-owner coverage, using the

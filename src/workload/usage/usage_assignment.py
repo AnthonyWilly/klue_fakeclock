@@ -1,3 +1,4 @@
+import copy
 import threading
 
 from workload.usage.heuristics.homogeneous_spread import HomogeneousSpreadHeuristic
@@ -73,6 +74,10 @@ class UsageAssignmentEngine:
 
         with self.state_lock:
             workload_state = self.state.setdefault(workload_key, {"mapping": {}, "last_assignment": {}})
+        return self._resolve_state(workload_state, real_pods_usage, emulated_pods_limit, emulated_pods)
+
+    def _resolve_state(self, workload_state, real_pods_usage, emulated_pods_limit, emulated_pods):
+        """Resolve one action against ``workload_state``, updating it in place."""
         real_pods = set(real_pods_usage.keys())
 
         # ----------------------------
@@ -150,6 +155,56 @@ class UsageAssignmentEngine:
         workload_state["last_assignment"] = assignment
 
         return assignment
+
+    @staticmethod
+    def _mapping_digest(workload_state):
+        return hash(frozenset(workload_state["mapping"].items()))
+
+    def mapping_digest(self, workload_key):
+        """Digest of the current real -> emulated mapping of a workload.
+
+        Digests are only comparable within one process.
+        """
+        with self.state_lock:
+            workload_state = self.state.get(workload_key)
+        return self._mapping_digest(workload_state or {"mapping": {}})
+
+    def project(self, workload_key, start, step, last, actions_by_step, emulated_pods_limit, emulated_pods):
+        """Project the assignment of a workload from step ``start`` to ``last``.
+
+        The projection starts from a copy of the current state, which must
+        already hold the real resolution of ``start``, and never changes
+        ``self.state``. Emulated pods and their limits stay fixed. For every
+        multiple of ``step`` after ``start`` up to ``last``, the actions of
+        ``actions_by_step[timestamp]`` (real pod usage maps, in trace order)
+        are resolved in order exactly as ``resolve`` would; a step without
+        action keeps the previous assignment.
+
+        Returns ``(series, digests)``: ``series`` maps each emulated pod to
+        its ``(timestamp, cpu, memory)`` for every step from ``start`` to
+        ``last``, without gaps (a pod missing from a step's assignment gets
+        zero there); ``digests`` holds the mapping digest of each step.
+        """
+        with self.state_lock:
+            workload_state = copy.deepcopy(self.state.get(workload_key) or {"mapping": {}, "last_assignment": {}})
+        timestamps = range(start, last + 1, step)
+        assignments, digests = [], []
+        assignment = workload_state["last_assignment"]
+        for timestamp in timestamps:
+            if timestamp != start:
+                for real_pods_usage in actions_by_step.get(timestamp, ()):
+                    assignment = self._resolve_state(
+                        workload_state, real_pods_usage, emulated_pods_limit, emulated_pods)
+            assignments.append(assignment)
+            digests.append(self._mapping_digest(workload_state))
+        pods = sorted({pod for assignment in assignments for pod in assignment})
+        zero = {"cpu": 0, "memory": 0}
+        series = {
+            pod: tuple((timestamp, usage["cpu"], usage["memory"])
+                       for timestamp, usage in zip(timestamps, (a.get(pod, zero) for a in assignments)))
+            for pod in pods
+        }
+        return series, tuple(digests)
 
     def apply_mapping(self, mapping, real_pods_usage, resource, remaining_emulated_pods=None):
         """

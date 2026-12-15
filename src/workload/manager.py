@@ -16,7 +16,9 @@ from util.k8s_object_applier import KubernetesObjectApplier
 import multiprocessing
 import queue
 import threading
-from workload.usage.usage_manager import UsageManager, usage_api_concurrency, usage_event_workers
+from workload.usage.usage_manager import (UsageManager, series_stats, usage_api_concurrency,
+                                          usage_event_workers)
+from workload.usage.usage_timeline import build_usage_timeline
 from workload.usage.usage_tracking import UsageTracker
 
 def release_queues(*queues):
@@ -65,17 +67,26 @@ class WorkloadManager:
         atexit.register(release_queues, self.usage_queue, self.usage_status)
         api_concurrency = usage_api_concurrency(self.speed_factor)
         event_workers = usage_event_workers(self.speed_factor, self.setup_concurrency)
+        # Above 1x usage is written as per-step series that KWOK follows by
+        # its clock; the usage process needs every future set-usage action.
+        if self.speed_factor > 1:
+            usage_timeline, usage_step, series_reason = build_usage_timeline(self.data['emulation'])
+        else:
+            usage_timeline, usage_step, series_reason = None, None, 'speed factor is not above 1x'
         self.usage_manager = UsageManager(self.usage_queue, reconcile_interval_seconds=5 / self.speed_factor,
                                           status_queue=self.usage_status,
                                           event_workers=event_workers,
-                                          api_concurrency=api_concurrency)
+                                          api_concurrency=api_concurrency,
+                                          usage_timeline=usage_timeline, usage_step=usage_step,
+                                          series_reason=series_reason)
         self.usage_progress = dict(api_concurrency=api_concurrency,
             event_workers=event_workers,
             skipped={'patch-usage': 0, 'clear-usage': 0},
             admission=dict(limit=self.USAGE_ADMISSION_LIMIT, waits=0, wait_real=0, max_wait_real=0),
             enqueued=0, completed=0, failed=0, pending=0,
             stopped=False, errors=[], late_events=0, max_lag_real=0, total_lag_real=0,
-            max_lag_logical=0, total_lag_logical=0, worst_event=None)
+            max_lag_logical=0, total_lag_logical=0, worst_event=None,
+            series=series_stats(usage_step, series_reason))
         self.usage_tracker = UsageTracker()
         self.usage_progress.update(self.usage_tracker.summary())
         self.usage_stop_sent = False
@@ -94,6 +105,8 @@ class WorkloadManager:
         # start UsageManager process
         self.log("[INFO] Starting UsageManager")
         self.usage_manager.start()
+        # The usage process received its own copy; this one is not read here.
+        self.usage_manager.usage_timeline = None
 
         setup = self.data["setup"]
 
@@ -352,6 +365,9 @@ class WorkloadManager:
             elif kind == 'skipped':
                 # Writes not issued because they could not change the cluster.
                 progress['skipped'] = message['stats']
+            elif kind == 'series':
+                # Usage series counters; enabled, step and reason are fixed at start.
+                progress['series'] = message['stats']
             elif kind == 'cache':
                 # Observation counters only; they do not prove usage progress.
                 progress['resource_cache'] = message['stats']
